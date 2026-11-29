@@ -1177,6 +1177,10 @@ mod tests {
 
     #[async_trait]
     impl InferenceBackend for MockBackend {
+        fn backend_type(&self) -> BackendType {
+            BackendType::LlamaServer
+        }
+
         async fn start(&self, _config: &Config, _profile: &str) -> Result<BackendInfo> {
             Err(Error::ConfigValidation("not used in test".into()))
         }

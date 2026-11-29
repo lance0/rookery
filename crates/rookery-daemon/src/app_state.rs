@@ -113,6 +113,40 @@ impl AppState {
             return Err(StartServerError::Shutdown);
         }
 
+        // A profile's engine is not necessarily the backend that is resident in
+        // `AppState`. A daemon that has only run llama-server profiles still
+        // holds a `LlamaServerBackend` when asked to start a vLLM or SGLang
+        // profile, and that backend would either reject the profile or start the
+        // wrong engine. Replace it here, the same thing `post_swap` does before
+        // starting the new backend.
+        //
+        // This runs before the `Starting` broadcast on purpose: if construction
+        // fails, the previous state and the previous backend are untouched, so
+        // there is no transient state to unwind and no window in which a client
+        // sees `Starting` for a start that will never happen.
+        {
+            let config = self.config.read().await;
+            if let Some(profile) = config.profiles.get(profile_name) {
+                let target = profile.backend_type();
+                let mut backend = self.backend.lock().await;
+                if backend.backend_type() != target {
+                    let new_backend = rookery_engine::backend::create_backend_with_error_notifier(
+                        profile,
+                        self.log_buffer.clone(),
+                        Some(self.cuda_error_tx.clone()),
+                    )
+                    .map_err(|e| StartServerError::Start(e.to_string()))?;
+                    tracing::info!(
+                        profile = %profile_name,
+                        from = ?backend.backend_type(),
+                        to = ?target,
+                        "replacing resident backend for the profile's engine"
+                    );
+                    *backend = new_backend;
+                }
+            }
+        }
+
         let starting_state = ServerState::Starting {
             profile: profile_name.to_string(),
             since: chrono::Utc::now(),
