@@ -10,11 +10,34 @@ SYSTEMD_DIR = /etc/systemd/system
 # SUDO_USER is the invoking user, so prefer it. Falling back to `whoami` keeps a
 # non-sudo install (a custom PREFIX in $HOME) working.
 SERVICE_USER ?= $(or $(SUDO_USER),$(shell whoami))
-# Likewise resolve HF_HOME against the invoking user's home, not root's -- a
-# container backend bind-mounts this, so /root/.cache/huggingface would also
-# hide every model on the box.
+# Likewise the invoking user's home, not root's.
 SERVICE_HOME ?= $(shell getent passwd $(SERVICE_USER) | cut -d: -f6)
-HF_HOME ?= $(if $(SERVICE_HOME),$(SERVICE_HOME),$(HOME))/.cache/huggingface
+
+# HF_HOME for the unit. Container backends bind-mount it, so a wrong value hides
+# every model on the box. sudo resets the environment, so HF_HOME is normally
+# unset here, and defaulting it blindly bakes ~/.cache/huggingface into the unit
+# even when the models live elsewhere. Resolved at install time, first match wins:
+#   1. HF_HOME on the make command line (or in make's environment)
+#   2. the value in the already-installed unit, so a reinstall never changes it
+#   3. SERVICE_USER's login environment, under sudo only: zsh reads ~/.zshenv,
+#      bash ~/.bash_profile or ~/.profile (not ~/.bashrc, which a
+#      non-interactive login shell skips)
+#   4. SERVICE_USER's ~/.cache/huggingface
+# A shell snippet rather than a make variable, so the sudo lookup runs only on
+# install. It sets $$hf_home and $$hf_src for the rest of the recipe line.
+UNIT_PATH = $(DESTDIR)$(SYSTEMD_DIR)/rookery.service
+RESOLVE_HF_HOME = hf_home='$(HF_HOME)'; hf_src='$(origin HF_HOME)'; \
+	if [ -z "$$hf_home" ] && [ -f '$(UNIT_PATH)' ]; then \
+		hf_home=$$(sed -n 's/^Environment="\{0,1\}HF_HOME=\([^"]*\)"\{0,1\}[[:space:]]*$$/\1/p' '$(UNIT_PATH)' | tail -n 1); \
+		hf_src='existing $(UNIT_PATH)'; \
+	fi; \
+	if [ -z "$$hf_home" ] && [ -n '$(SUDO_USER)' ]; then \
+		hf_home=$$(sudo -u '$(SERVICE_USER)' -i printenv HF_HOME </dev/null 2>/dev/null | tail -n 1); \
+		case "$$hf_home" in /*) hf_src="$(SERVICE_USER)'s login environment" ;; *) hf_home= ;; esac; \
+	fi; \
+	if [ -z "$$hf_home" ]; then \
+		hf_home='$(if $(SERVICE_HOME),$(SERVICE_HOME),$(HOME))/.cache/huggingface'; hf_src='default'; \
+	fi
 
 # Only the install steps need root. Building under sudo breaks three ways at once:
 # trunk lives in the invoking user's ~/.cargo/bin and is not on root's PATH, HOME
@@ -60,21 +83,27 @@ install: dashboard build
 	install -m 755 target/release/rookery $(DESTDIR)$(BINDIR)/rookery.new
 	mv -f $(DESTDIR)$(BINDIR)/rookery.new $(DESTDIR)$(BINDIR)/rookery
 	@echo "Installed rookeryd and rookery to $(BINDIR)"
-	@# Generate systemd unit from template
-	@sed \
+	@# Generate systemd unit from template. One shell, so HF_HOME is read from
+	@# the old unit before the new one replaces it.
+	@set -e; $(RESOLVE_HF_HOME); \
+	sed \
 		-e 's|@BINDIR@|$(BINDIR)|g' \
 		-e 's|@USER@|$(SERVICE_USER)|g' \
-		-e 's|@HF_HOME@|$(HF_HOME)|g' \
-		rookery.service.in > rookery.service.generated
-	install -m 644 rookery.service.generated $(DESTDIR)$(SYSTEMD_DIR)/rookery.service
-	@rm -f rookery.service.generated
-	@echo "Installed rookery.service to $(SYSTEMD_DIR)"
-	@echo "  User=$(SERVICE_USER)"
-	@echo "  HF_HOME=$(HF_HOME)"
+		-e "s|@HF_HOME@|$$hf_home|g" \
+		rookery.service.in > rookery.service.generated; \
+	install -m 644 rookery.service.generated $(UNIT_PATH); \
+	rm -f rookery.service.generated; \
+	echo "Installed rookery.service to $(SYSTEMD_DIR)"; \
+	echo "  User=$(SERVICE_USER)"; \
+	echo "  HF_HOME=$$hf_home  (from $$hf_src)"; \
+	if [ ! -d "$$hf_home" ]; then \
+		echo "  WARNING: $$hf_home does not exist. Container backends will"; \
+		echo "    bind-mount an empty directory until models are downloaded there."; \
+	fi
 	@echo ""
 	@echo "  ^ check both. The daemon reads config from ~USER/.config/rookery and"
 	@echo "    bind-mounts HF_HOME for container backends; wrong values crash-loop"
-	@echo "    or hide your models. Override with:"
+	@echo "    or hide your models. A reinstall keeps the unit's HF_HOME. Override with:"
 	@echo "      sudo make install SERVICE_USER=you HF_HOME=/path/to/models"
 	@echo ""
 	@echo "Next steps:"

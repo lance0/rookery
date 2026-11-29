@@ -165,6 +165,8 @@ This builds both binaries, installs them to `/usr/local/bin`, and sets up a syst
 sudo make install PREFIX=/opt/rookery SERVICE_USER=myuser HF_HOME=/mnt/models
 ```
 
+`HF_HOME` in the unit comes from, in order: `HF_HOME=` on the make command line, the value in an already-installed `rookery.service` (so a reinstall keeps it), the invoking user's login environment (zsh's `~/.zshenv`, or bash's `~/.bash_profile` / `~/.profile`; not `~/.bashrc`), and finally `~/.cache/huggingface`. The install prints the value and where it came from, and warns if the directory does not exist. Container backends bind-mount it, so check it before restarting.
+
 ### Testing
 
 After cloning, verify your build with the canonical test command:
