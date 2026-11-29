@@ -143,6 +143,7 @@ where
     // settled its state.
     ticker.tick().await;
 
+    let mut consecutive_dead = 0u32;
     loop {
         tokio::select! {
             result = &mut health => {
@@ -152,8 +153,23 @@ where
                 };
             }
             _ = ticker.tick() => {
-                if !is_alive().await {
-                    return HealthWait::ContainerGone;
+                // The probe runs inside this arm, so the health future is not
+                // polled meanwhile; bound it so a wedged Docker daemon cannot
+                // outlast the health timeout. A timed-out probe is "unknown"
+                // and treated as alive.
+                let alive = tokio::time::timeout(probe_interval, is_alive())
+                    .await
+                    .unwrap_or(true);
+                if alive {
+                    consecutive_dead = 0;
+                } else {
+                    // The probes map any docker CLI error to "not running", so
+                    // one miss may be a CLI hiccup; only a repeat ends a cold
+                    // start that may be minutes into loading.
+                    consecutive_dead += 1;
+                    if consecutive_dead >= 2 {
+                        return HealthWait::ContainerGone;
+                    }
                 }
             }
         }
@@ -4590,6 +4606,85 @@ mod sglang_tests {
         assert!(
             matches!(outcome, HealthWait::TimedOut(_)),
             "an alive container waits out the health budget, got {outcome:?}"
+        );
+    }
+
+    /// One "not running" answer may be a docker CLI hiccup; a probe that
+    /// recovers on the next tick must not tear down the start.
+    #[tokio::test]
+    async fn liveness_probe_survives_one_false_then_true() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { n % 2 == 1 } // false, true, false, true, ...
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::TimedOut(_)),
+            "isolated misses must not report ContainerGone, got {outcome:?}"
+        );
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+    }
+
+    /// Two consecutive "not running" answers mean the container really exited.
+    #[tokio::test]
+    async fn liveness_probe_fails_after_two_consecutive_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_millis(10),
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { n == 0 } // true, then false forever
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::ContainerGone),
+            "expected ContainerGone, got {outcome:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A probe that never returns (wedged dockerd) must not stall the wait
+    /// past its health timeout.
+    #[tokio::test]
+    async fn liveness_probe_hang_does_not_defeat_health_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_health_or_liveness(
+                port,
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(50),
+                std::future::pending::<bool>,
+            ),
+        )
+        .await
+        .expect("a hung liveness probe must not hang the health wait");
+
+        assert!(
+            matches!(outcome, HealthWait::TimedOut(_)),
+            "expected TimedOut, got {outcome:?}"
         );
     }
 
