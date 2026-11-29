@@ -63,12 +63,16 @@ pub async fn check_health_at(port: u16, path: &str, timeout: Duration) -> bool {
 
 /// Check if the server is busy processing requests.
 ///
-/// Probes llama-server's `/slots` first, then SGLang's Prometheus `/metrics`,
-/// then `health_path` for a JSON body carrying `running` / `waiting` counts,
-/// which is how a generic command backend can report it. `/slots` is
-/// llama.cpp-only — SGLang answers it 404 — and the backend type is not
-/// plumbed down here, so probing answers for every backend without threading
-/// an enum through every caller.
+/// Probes llama-server's `/slots` first, then SGLang's Prometheus `/metrics`.
+/// `/slots` is llama.cpp-only — SGLang answers it 404 — and the backend type
+/// is not plumbed down here, so probing answers for every backend without
+/// threading an enum through every caller.
+///
+/// `health_path` is `Some` only for command profiles: their health body may
+/// carry `running` / `waiting`, read as in-flight / queued requests. Other
+/// backends pass `None` so they pay no extra request (SGLang's `/health` can
+/// run a generation). A server whose `running` means "process is up" would
+/// read as permanently busy and never be restarted when wedged.
 ///
 /// Returns false when no endpoint gives a usable answer (unreachable,
 /// non-success, unparseable). That fail-open behaviour is load-bearing: the
@@ -79,7 +83,7 @@ pub async fn check_health_at(port: u16, path: &str, timeout: Duration) -> bool {
 /// defers the restart for as long as it hangs. That matches the long-standing
 /// llama.cpp behaviour, so it is parity, not a new gap — add a consecutive-skip
 /// cap only if a stuck request is ever actually observed.
-pub async fn check_slots_busy(port: u16, health_path: &str, timeout: Duration) -> bool {
+pub async fn check_slots_busy(port: u16, health_path: Option<&str>, timeout: Duration) -> bool {
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(e) => {
@@ -127,6 +131,9 @@ pub async fn check_slots_busy(port: u16, health_path: &str, timeout: Duration) -
         Err(e) => tracing::debug!(port, error = %e, "metrics check request failed"),
     }
 
+    let Some(health_path) = health_path else {
+        return false;
+    };
     match client
         .get(format!("http://127.0.0.1:{port}{health_path}"))
         .send()
@@ -469,7 +476,7 @@ mod tests {
         });
 
         assert!(
-            check_slots_busy(port, "/health", Duration::from_secs(5)).await,
+            check_slots_busy(port, None, Duration::from_secs(5)).await,
             "a 404 on /slots must fall back to /metrics, not report the server idle"
         );
 
@@ -483,7 +490,7 @@ mod tests {
         drop(listener);
 
         assert!(
-            !check_slots_busy(port, "/health", Duration::from_secs(1)).await,
+            !check_slots_busy(port, None, Duration::from_secs(1)).await,
             "an unreachable server must not be reported busy — that would veto the restart"
         );
     }
@@ -526,22 +533,26 @@ mod tests {
     #[tokio::test]
     async fn test_check_slots_busy_falls_back_to_health_path() {
         // No /slots, no /metrics, queue counts on a custom health path.
-        let app = axum::Router::new().route(
-            "/ready",
-            axum::routing::get(|| async {
-                axum::Json(serde_json::json!({"status": "ok", "running": true, "waiting": 0}))
-            }),
-        );
+        let busy = || async {
+            axum::Json(serde_json::json!({"status": "ok", "running": true, "waiting": 0}))
+        };
+        let app = axum::Router::new()
+            .route("/ready", axum::routing::get(busy))
+            .route("/health", axum::routing::get(busy));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        assert!(check_slots_busy(port, "/ready", Duration::from_secs(5)).await);
+        assert!(check_slots_busy(port, Some("/ready"), Duration::from_secs(5)).await);
         assert!(
-            !check_slots_busy(port, "/health", Duration::from_secs(5)).await,
+            !check_slots_busy(port, Some("/missing"), Duration::from_secs(5)).await,
             "a 404 on the health path is undecidable and must fail open"
+        );
+        assert!(
+            !check_slots_busy(port, None, Duration::from_secs(5)).await,
+            "non-command backends must not probe /health, even when it reads busy"
         );
 
         handle.abort();

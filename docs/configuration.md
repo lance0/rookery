@@ -392,9 +392,13 @@ make `health_path` an endpoint that fails until loading finishes.
 The canary does not restart a busy server. After llama-server's `/slots` and
 SGLang's `/metrics`, it reads `health_path` and treats a JSON body with
 `running` or `waiting` set to `true` or a number above zero as busy, for
-example `{"status":"ok","running":true,"waiting":2}`. A server that reports
-neither is never considered busy, so a long generation can look like a hang;
-expose those fields if your requests run longer than the canary's 10 s timeout.
+example `{"status":"ok","running":true,"waiting":2}`. The fields must mean
+requests in flight and queued: a server that sends `"running": true` to mean
+"the process is up" reads as permanently busy, and the canary will never
+restart it when it wedges. A server that reports neither is never considered
+busy, so a long generation can look like a hang; expose those fields if your
+requests run longer than the canary's 10 s timeout. Only command profiles read
+`health_path` for this.
 
 Release tracking does not apply: a command profile has no upstream release
 feed, so `rookery releases` reports no release data while one is active.

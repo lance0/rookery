@@ -810,6 +810,12 @@ impl Config {
                 }
             }
 
+            if profile.model.is_empty() {
+                return Err(Error::ConfigValidation(format!(
+                    "profile '{name}' requires `model` (only command profiles may omit it)"
+                )));
+            }
+
             let Some(model) = self.models.get(&profile.model) else {
                 return Err(Error::InvalidModelRef {
                     profile: name.clone(),
@@ -2463,9 +2469,10 @@ argv = ["/bin/sh"]
             "default_profile = \"p\"\n[profiles.p]\nport = 8081\n[profiles.p.vllm]\ndocker_image = \"x\"\n",
         )
         .unwrap();
-        assert!(matches!(
-            config.validate(),
-            Err(Error::InvalidModelRef { .. })
-        ));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("profile 'p' requires `model`"),
+            "an omitted model must say so, not report unknown model '': {err}"
+        );
     }
 }
