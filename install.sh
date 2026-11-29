@@ -36,14 +36,36 @@ if [ -z "$VERSION" ]; then
 fi
 
 URL="https://github.com/$REPO/releases/download/$VERSION/rookery-$TARGET.tar.gz"
+SUMS_URL="https://github.com/$REPO/releases/download/$VERSION/SHA256SUMS"
 
 echo "Installing rookery $VERSION for $TARGET..."
 
-# Download and extract
+# Download, verify, then extract. The archive is never piped straight into tar:
+# a truncated download or a swapped-in artifact would otherwise be unpacked and
+# installed without complaint.
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
-curl -fsSL "$URL" | tar xz -C "$TMPDIR"
+ARCHIVE="$TMPDIR/rookery-$TARGET.tar.gz"
+SUMS_FILE="$TMPDIR/SHA256SUMS"
+SUMS_PATTERN="^[0-9a-f]{64} [ *]rookery-$TARGET\.tar\.gz\$"
+
+curl -fsSL -o "$ARCHIVE" "$URL"
+curl -fsSL -o "$SUMS_FILE" "$SUMS_URL"
+
+if ! grep -Eq "$SUMS_PATTERN" "$SUMS_FILE"; then
+  echo "error: SHA256SUMS has no entry for rookery-$TARGET.tar.gz" >&2
+  exit 1
+fi
+
+# Check only this target's line; --ignore-missing is irrelevant here, and other
+# targets' archives are not downloaded.
+if ! (cd "$TMPDIR" && grep -E "$SUMS_PATTERN" "$SUMS_FILE" | sha256sum -c -); then
+  echo "error: checksum verification failed for rookery-$TARGET.tar.gz" >&2
+  exit 1
+fi
+
+tar xzf "$ARCHIVE" -C "$TMPDIR"
 
 # Create install directory if it doesn't exist
 if [ ! -d "$INSTALL_DIR" ]; then
@@ -72,6 +94,45 @@ else
   echo "Config already exists at $CONFIG_DIR/config.toml (not overwritten)"
 fi
 
+# Render the systemd unit into a durable location. The template ships inside the
+# release archive, but $TMPDIR is deleted when this script exits, so a path into
+# it is useless to the user. Filling the placeholders here also means the unit
+# works as printed: bindir is whatever was installed above, and User/HF_HOME are
+# the invoking user's, not root's.
+SERVICE_PATH="$CONFIG_DIR/rookery.service"
+
+# Escape the replacement side of a sed expression; paths may contain `&`, `\`,
+# or the `|` delimiter we use.
+escape_sed() {
+  printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
+}
+
+if [ -f "$TMPDIR/rookery.service.in" ]; then
+  SERVICE_USER="${SUDO_USER:-$(whoami)}"
+  SERVICE_HOME=""
+  if [ -n "$SUDO_USER" ]; then
+    SERVICE_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+  fi
+  [ -n "$SERVICE_HOME" ] || SERVICE_HOME="$HOME"
+  HF_HOME_DIR="${HF_HOME:-$SERVICE_HOME/.cache/huggingface}"
+
+  # Render to a temporary file and rename, so a failed render cannot leave a
+  # half-written unit at the path we tell the user to install.
+  SERVICE_TMP=$(mktemp "$CONFIG_DIR/.rookery.service.XXXXXX")
+  sed -e "s|@BINDIR@|$(escape_sed "$INSTALL_DIR")|g" \
+      -e "s|@USER@|$(escape_sed "$SERVICE_USER")|g" \
+      -e "s|@HF_HOME@|$(escape_sed "$HF_HOME_DIR")|g" \
+      "$TMPDIR/rookery.service.in" > "$SERVICE_TMP"
+  # mktemp creates 0600; a unit meant to be copied to /etc/systemd/system and
+  # reviewed by the user should be world-readable.
+  chmod 644 "$SERVICE_TMP"
+  mv "$SERVICE_TMP" "$SERVICE_PATH"
+  echo "Rendered systemd unit at $SERVICE_PATH"
+else
+  echo "warning: rookery.service.in missing from archive; no systemd unit rendered" >&2
+  SERVICE_PATH=""
+fi
+
 echo ""
 echo "Installed rookeryd and rookery to $INSTALL_DIR"
 echo ""
@@ -80,9 +141,10 @@ echo "  1. Edit config:    \$EDITOR $CONFIG_DIR/config.toml"
 echo "  2. Set llama_server path to your llama-server binary"
 echo "  3. Start daemon:   rookeryd &"
 echo ""
-echo "For systemd setup, copy the service template:"
-echo "  sudo cp $TMPDIR/rookery.service.in /etc/systemd/system/rookery.service"
-echo "  # Edit the file to set User, ExecStart path, and HF_HOME"
-echo "  sudo systemctl daemon-reload && sudo systemctl enable --now rookery"
-echo ""
+if [ -n "$SERVICE_PATH" ]; then
+  echo "For systemd setup, install the rendered unit (paths and user already filled in):"
+  echo "  sudo cp $SERVICE_PATH /etc/systemd/system/rookery.service"
+  echo "  sudo systemctl daemon-reload && sudo systemctl enable --now rookery"
+  echo ""
+fi
 echo "Run 'rookery --help' to get started"
