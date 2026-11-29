@@ -498,6 +498,10 @@ pub struct VllmBackend {
     /// Handle to the background log capture task (docker compose logs -f).
     /// Aborted on stop() to terminate log streaming.
     log_task: Mutex<Option<JoinHandle<()>>>,
+    /// Set before `docker compose up -d` and cleared by a successful stop(), so
+    /// stop() runs `down` even when the start never learned a container id
+    /// (it failed or was abandoned between `up` and capturing the id).
+    up_issued: AtomicBool,
 }
 
 impl VllmBackend {
@@ -522,6 +526,7 @@ impl VllmBackend {
             daemon_error_tx,
             info: Mutex::new(None),
             log_task: Mutex::new(None),
+            up_issued: AtomicBool::new(false),
         }
     }
 
@@ -728,6 +733,7 @@ impl InferenceBackend for VllmBackend {
         tracing::info!(profile, compose_file = %self.compose_file_path.display(), "starting vLLM via docker compose");
 
         // Run docker compose up -d
+        self.up_issued.store(true, Ordering::SeqCst);
         self.docker_compose_cmd(&["up", "-d"]).await?;
 
         // Capture container ID
@@ -825,9 +831,9 @@ impl InferenceBackend for VllmBackend {
     }
 
     async fn stop(&self) -> Result<()> {
-        // No-op if not running
+        // No-op if nothing was ever brought up
         let has_container = self.container_id.lock().await.is_some();
-        if !has_container {
+        if !has_container && !self.up_issued.load(Ordering::SeqCst) {
             return Ok(());
         }
 
@@ -848,6 +854,7 @@ impl InferenceBackend for VllmBackend {
         // Only clear internal state after successful docker compose down
         *self.container_id.lock().await = None;
         *self.info.lock().await = None;
+        self.up_issued.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -1362,6 +1369,11 @@ impl InferenceBackend for SglangBackend {
 
         tracing::info!(profile, container = %name, "starting SGLang via docker run");
 
+        // Record the name before `docker run` can create anything. The name is
+        // fixed, so stop() can remove the container by it even if this start is
+        // abandoned while it is still pulling or being discovered.
+        *self.container_name.lock().await = Some(name.clone());
+
         let mut child = tokio::process::Command::new("docker")
             .args(&argv)
             .stdout(std::process::Stdio::null())
@@ -1422,6 +1434,7 @@ impl InferenceBackend for SglangBackend {
                         task.abort();
                     }
                     Self::remove_stale_container(&name).await;
+                    *self.container_name.lock().await = None;
                     return Err(last_err.unwrap_or_else(|| {
                         Error::ConfigValidation(
                             "SGLang container did not appear after docker run".into(),
@@ -1522,20 +1535,20 @@ impl InferenceBackend for SglangBackend {
     }
 
     async fn stop(&self) -> Result<()> {
+        // Teardown is by container name, so the attached `docker run` client has
+        // no remaining job. Abort it (and, via kill_on_drop, its child) first,
+        // even with no name recorded, so it cannot create a container after we
+        // return; a failed stop below keeps the identity and retries by name.
+        if let Some(task) = self.run_task.lock().await.take() {
+            task.abort();
+        }
+
         let name = self.container_name.lock().await.clone();
         let Some(name) = name else {
             return Ok(());
         };
 
         tracing::info!(container = %name, "stopping SGLang container");
-
-        // Teardown from here is by container name, so the attached `docker run`
-        // client has no remaining job. Abort it (and, via kill_on_drop, its
-        // child) before the container is removed; a failed stop below keeps the
-        // identity and retries by name, not through this client.
-        if let Some(task) = self.run_task.lock().await.take() {
-            task.abort();
-        }
 
         let out = tokio::process::Command::new("docker")
             .args(["stop", "-t", "20", &name])
@@ -4698,6 +4711,33 @@ mod sglang_tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "stop() must abort the docker run supervisor"
+        );
+    }
+
+    /// A start abandoned before the container was found leaves a run_task and no
+    /// container id. stop() must still abort the `docker run` client, or it can
+    /// create a container after the stop returned.
+    #[tokio::test]
+    async fn stop_aborts_run_task_without_a_container() {
+        let backend = SglangBackend::new(Arc::new(LogBuffer::new(16)));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(dropped.clone());
+        let handle = tokio::spawn(async move {
+            let _flag = guard;
+            std::future::pending::<()>().await;
+        });
+        *backend.run_task.lock().await = Some(handle);
+
+        backend.stop().await.unwrap();
+
+        assert!(backend.run_task.lock().await.is_none());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stop() must abort the docker run supervisor even with no container name"
         );
     }
 

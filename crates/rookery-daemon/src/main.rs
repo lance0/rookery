@@ -1091,26 +1091,42 @@ async fn main() {
 
     let auth_layer = middleware::from_fn_with_state(state.clone(), auth::require_api_key);
 
+    // Lifecycle and config changes run to completion even if the client
+    // disconnects; see routes::run_to_completion.
+    let detach = middleware::from_fn(routes::run_to_completion);
+
     let protected_api = Router::new()
         .route("/status", get(routes::get_status))
         .route("/gpu", get(routes::get_gpu))
         .route("/logs", get(routes::get_logs))
         .route("/events", get(sse::get_events))
-        .route("/start", post(routes::post_start))
-        .route("/stop", post(routes::post_stop))
-        .route("/sleep", post(routes::post_sleep))
-        .route("/wake", post(routes::post_wake))
-        .route("/swap", post(routes::post_swap))
+        .route("/start", post(routes::post_start).layer(detach.clone()))
+        .route("/stop", post(routes::post_stop).layer(detach.clone()))
+        .route("/sleep", post(routes::post_sleep).layer(detach.clone()))
+        .route("/wake", post(routes::post_wake).layer(detach.clone()))
+        .route("/swap", post(routes::post_swap).layer(detach.clone()))
         .route("/profiles", get(routes::get_profiles))
         .route("/bench", get(routes::get_bench))
         .route("/agents", get(routes::get_agents))
-        .route("/agents/start", post(routes::post_agent_start))
-        .route("/agents/stop", post(routes::post_agent_stop))
-        .route("/agents/{name}/update", post(routes::post_agent_update))
+        .route(
+            "/agents/start",
+            post(routes::post_agent_start).layer(detach.clone()),
+        )
+        .route(
+            "/agents/stop",
+            post(routes::post_agent_stop).layer(detach.clone()),
+        )
+        .route(
+            "/agents/{name}/update",
+            post(routes::post_agent_update).layer(detach.clone()),
+        )
         .route("/agents/{name}/health", get(routes::get_agent_health))
         .route("/config", get(routes::get_config))
-        .route("/config/profile/{name}", put(routes::put_profile))
-        .route("/reload", post(routes::post_reload))
+        .route(
+            "/config/profile/{name}",
+            put(routes::put_profile).layer(detach.clone()),
+        )
+        .route("/reload", post(routes::post_reload).layer(detach))
         .route("/model-info", get(routes::get_model_info))
         .route("/server-stats", get(routes::get_server_stats))
         .route("/chat", post(routes::post_chat))
