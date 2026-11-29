@@ -262,15 +262,37 @@ fn generation_name() -> String {
 
 /// Relative path of a database's backup inside the generation directory.
 ///
-/// `discover_databases` returns paths one level down as well as in the root, so
-/// `cron/executions.db` and a root `executions.db` would otherwise write to the
-/// same name and the second would fail as "output file already exists".
-fn backup_file_name(root: &Path, db: &Path) -> String {
-    let relative = db.strip_prefix(root).unwrap_or(db);
-    format!(
-        "{}{BACKUP_SUFFIX}",
-        relative.to_string_lossy().replace(['/', '\\'], "_")
-    )
+/// The directory structure is mirrored, so `cron/executions.db` becomes
+/// `cron/executions.db.bak` and cannot collide with a root `executions.db`.
+/// Flattening the two into one filename made the second copy fail as "output
+/// file already exists".
+///
+/// A path that is not below `root` (or that uses `..` to climb out of it)
+/// cannot be mirrored without escaping the generation directory, so it falls
+/// back to the bare file name.
+fn backup_file_name(root: &Path, db: &Path) -> PathBuf {
+    let relative = db.strip_prefix(root).ok().filter(|relative| {
+        !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+    });
+
+    let mut relative = match relative {
+        Some(relative) => relative.to_path_buf(),
+        None => match db.file_name() {
+            Some(name) => PathBuf::from(name),
+            None => PathBuf::from("database"),
+        },
+    };
+
+    let mut name = match relative.file_name() {
+        Some(name) => name.to_os_string(),
+        None => std::ffi::OsString::from("database"),
+    };
+    name.push(BACKUP_SUFFIX);
+    relative.set_file_name(name);
+    relative
 }
 
 /// Whether a generation directory holds a copy that completed verification.
