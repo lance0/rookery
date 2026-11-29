@@ -3837,6 +3837,7 @@ mod tests {
         fn vllm_test_profile() -> rookery_core::config::Profile {
             rookery_core::config::Profile {
                 sglang: None,
+                command: None,
                 model: "test_model".into(),
                 port: 19877,
                 llama_server: None,

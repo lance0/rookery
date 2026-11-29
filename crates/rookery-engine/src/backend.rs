@@ -383,6 +383,10 @@ impl CommandBackend {
 
 #[async_trait]
 impl InferenceBackend for CommandBackend {
+    fn backend_type(&self) -> BackendType {
+        BackendType::Command
+    }
+
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         let prof = config
             .profiles
