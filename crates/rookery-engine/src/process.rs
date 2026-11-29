@@ -34,6 +34,32 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Read the process start time from `/proc/{pid}/stat` field 22.
+///
+/// The value is in clock ticks since boot. Combined with the PID it identifies
+/// a process across PID reuse: a recycled PID has a different start time.
+/// Returns `None` if the process is gone or the file cannot be parsed.
+pub fn pid_start_ticks(pid: u32) -> Option<u64> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The comm field (2) may contain spaces and parens, so split after the
+    // last ')'. The next token is field 3 (state); start time is field 22,
+    // i.e. index 19 in that suffix.
+    let pos = content.rfind(')')?;
+    content[pos + 1..]
+        .split_whitespace()
+        .nth(19)
+        .and_then(|token| token.parse().ok())
+}
+
+/// True when `pid` still belongs to the process recorded with `expected_ticks`.
+/// When no ticks were recorded we cannot tell, so treat it as a match.
+fn matches_recorded_ticks(pid: u32, expected_ticks: Option<u64>) -> bool {
+    match expected_ticks {
+        Some(ticks) => pid_start_ticks(pid) == Some(ticks),
+        None => true,
+    }
+}
+
 pub struct ProcessManager {
     child: Arc<Mutex<Option<Child>>>,
     info: Arc<Mutex<Option<ProcessInfo>>>,
@@ -50,6 +76,8 @@ pub struct ProcessInfo {
     pub started_at: chrono::DateTime<Utc>,
     pub command_line: Vec<String>,
     pub exe_path: PathBuf,
+    /// `/proc/<pid>/stat` start time captured at spawn.
+    pub start_ticks: Option<u64>,
 }
 
 impl ProcessManager {
@@ -136,6 +164,7 @@ impl ProcessManager {
             // link already names the real executable that adoption will see.
             exe_path: std::fs::read_link(format!("/proc/{pid}/exe"))
                 .unwrap_or_else(|_| config.llama_server.clone()),
+            start_ticks: pid_start_ticks(pid),
         };
 
         // Capture stdout/stderr into log buffer
@@ -208,10 +237,22 @@ impl ProcessManager {
                     let _ = child.kill().await;
                 }
             }
-        } else if let Some(info) = self.info.lock().await.as_ref() {
+        } else if let Some((pid, start_ticks)) = {
+            let info = self.info.lock().await;
+            info.as_ref().map(|info| (info.pid, info.start_ticks))
+        } {
             // No child handle (daemon restarted), but we know the PID — kill by PID
-            let pid = info.pid;
             tracing::info!(pid, "stopping llama-server (orphan PID, no child handle)");
+
+            if !matches_recorded_ticks(pid, start_ticks) {
+                tracing::warn!(
+                    pid,
+                    "orphan PID was recycled by another process, refusing to signal"
+                );
+                *child_lock = None;
+                *self.info.lock().await = None;
+                return Ok(());
+            }
 
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(pid as i32),
@@ -226,11 +267,31 @@ impl ProcessManager {
                     tracing::info!(pid, "orphan llama-server exited");
                     break;
                 }
+                // The PID may have exited and been reused while we waited.
+                // Never signal a process that no longer matches the record.
+                if !matches_recorded_ticks(pid, start_ticks) {
+                    tracing::warn!(
+                        pid,
+                        "orphan PID was recycled during shutdown wait, refusing to signal"
+                    );
+                    *child_lock = None;
+                    *self.info.lock().await = None;
+                    return Ok(());
+                }
             }
 
             // SIGKILL if still alive
             let proc_path = std::path::PathBuf::from(format!("/proc/{pid}"));
             if proc_path.exists() {
+                if !matches_recorded_ticks(pid, start_ticks) {
+                    tracing::warn!(
+                        pid,
+                        "orphan PID was recycled before SIGKILL, refusing to signal"
+                    );
+                    *child_lock = None;
+                    *self.info.lock().await = None;
+                    return Ok(());
+                }
                 tracing::warn!(pid, "orphan didn't exit, sending SIGKILL");
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid as i32),
@@ -248,6 +309,12 @@ impl ProcessManager {
 
     /// Adopt an existing process by PID (used when daemon restarts and finds a running server).
     pub async fn adopt(&self, info: ProcessInfo) {
+        let mut info = info;
+        if info.start_ticks.is_none() {
+            // The caller had no recorded identity (older state file, or a
+            // backend that does not persist ticks) — capture the live one.
+            info.start_ticks = pid_start_ticks(info.pid);
+        }
         tracing::info!(pid = info.pid, profile = %info.profile, "adopting existing llama-server");
         // Drop any stale child handle first — otherwise is_running()/stop() would
         // act on the old child while `info` describes the adopted process.
@@ -263,7 +330,7 @@ impl ProcessManager {
         } else {
             // No child handle — check by PID (adopted process), excluding zombies
             if let Some(info) = self.info.lock().await.as_ref() {
-                is_pid_alive(info.pid)
+                is_pid_alive(info.pid) && matches_recorded_ticks(info.pid, info.start_ticks)
             } else {
                 false
             }
@@ -279,16 +346,30 @@ impl ProcessManager {
         let info = self.info.lock().await.clone();
 
         match (alive, info) {
-            (true, Some(info)) => ServerState::Running {
-                profile: info.profile,
-                pid: info.pid,
-                port: info.port,
-                since: info.started_at,
-                command_line: info.command_line,
-                exe_path: Some(info.exe_path),
-                backend_type: rookery_core::config::BackendType::LlamaServer,
-                container_id: None,
-            },
+            (true, Some(mut info)) => {
+                // Re-read identity at persistence time. With a command_prefix
+                // wrapper the exec may have happened after spawn (and after
+                // readiness checks), so the spawn-time exe can be the wrapper.
+                // Adoption compares this link, so persist the live one; fall
+                // back to the spawn-time values if /proc is unreadable.
+                if let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", info.pid)) {
+                    info.exe_path = exe;
+                }
+                if let Some(ticks) = pid_start_ticks(info.pid) {
+                    info.start_ticks = Some(ticks);
+                }
+                ServerState::Running {
+                    profile: info.profile,
+                    pid: info.pid,
+                    port: info.port,
+                    since: info.started_at,
+                    command_line: info.command_line,
+                    exe_path: Some(info.exe_path),
+                    start_ticks: info.start_ticks,
+                    backend_type: rookery_core::config::BackendType::LlamaServer,
+                    container_id: None,
+                }
+            }
             _ => ServerState::Stopped,
         }
     }
@@ -415,6 +496,25 @@ mod tests {
         assert!(
             matches!(state, 'R' | 'S' | 'D'),
             "test process should be alive (R/S/D), got '{state}'"
+        );
+    }
+
+    // ── Start-ticks identity tests ────────────────────────────────────
+
+    #[test]
+    fn test_pid_start_ticks_current_process_is_some_and_stable() {
+        let pid = std::process::id();
+        let first = pid_start_ticks(pid).expect("current process should have start ticks");
+        let second = pid_start_ticks(pid).expect("current process should have start ticks");
+        assert_eq!(
+            first, second,
+            "start ticks must not change for a live process"
+        );
+        assert!(first > 0, "start ticks should be positive, got {first}");
+        assert_eq!(
+            pid_start_ticks(999_999_999),
+            None,
+            "missing process should have no start ticks"
         );
     }
 
@@ -550,6 +650,7 @@ mod tests {
         let pid = child.id().unwrap();
 
         let info = ProcessInfo {
+            start_ticks: None,
             pid,
             port: 19005,
             profile: "adopted".into(),
@@ -590,6 +691,7 @@ mod tests {
         let pid = child.id().unwrap();
 
         let info = ProcessInfo {
+            start_ticks: None,
             pid,
             port: 19006,
             profile: "adopted".into(),
@@ -678,6 +780,95 @@ mod tests {
             matches!(state, ServerState::Stopped),
             "expected Stopped, got {state:?}"
         );
+    }
+
+    /// to_server_state() re-reads the live exe link and start ticks at
+    /// persistence time, so an exec'ing wrapper is stored as llama-server.
+    #[tokio::test]
+    async fn test_to_server_state_refreshes_identity_from_proc() {
+        let (_dir, script) = make_sleep_script();
+        let config = make_test_config(&script, 19018);
+        let pm = ProcessManager::new(Arc::new(LogBuffer::new(100)));
+
+        let info = pm.start(&config, "test").await.unwrap();
+        let live_exe = std::fs::read_link(format!("/proc/{}/exe", info.pid)).unwrap();
+        let live_ticks = pid_start_ticks(info.pid).expect("live ticks");
+
+        // Simulate a wrapper that exec'd after spawn: the in-memory identity is
+        // stale and no longer names the process that is actually running.
+        {
+            let mut guard = pm.info.lock().await;
+            let stored = guard.as_mut().unwrap();
+            stored.exe_path = PathBuf::from("/nonexistent/wrapper");
+            stored.start_ticks = Some(0);
+        }
+
+        match pm.to_server_state().await {
+            ServerState::Running {
+                exe_path,
+                start_ticks,
+                ..
+            } => {
+                assert_eq!(
+                    exe_path,
+                    Some(live_exe),
+                    "exe_path should be the live /proc link"
+                );
+                assert_eq!(
+                    start_ticks,
+                    Some(live_ticks),
+                    "start_ticks should be re-read from /proc"
+                );
+            }
+            other => panic!("expected Running state, got {other:?}"),
+        }
+
+        pm.stop().await.unwrap();
+    }
+
+    /// An adopted process whose recorded start ticks no longer match the PID
+    /// must not report running and must never be signalled.
+    #[tokio::test]
+    async fn test_adopted_recycled_pid_is_not_running_and_not_signalled() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let pm = ProcessManager::new(log_buffer);
+
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let recorded = pid_start_ticks(pid).expect("live ticks");
+
+        let info = ProcessInfo {
+            pid,
+            port: 19019,
+            profile: "adopted".into(),
+            started_at: Utc::now(),
+            command_line: vec!["/bin/sleep".into(), "60".into()],
+            exe_path: PathBuf::from("/bin/sleep"),
+            start_ticks: Some(recorded + 1),
+        };
+        pm.adopt(info).await;
+
+        assert!(
+            !pm.is_running().await,
+            "a PID with different start ticks must not report running"
+        );
+        assert!(
+            matches!(pm.to_server_state().await, ServerState::Stopped),
+            "recycled PID must persist as Stopped"
+        );
+
+        pm.stop().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            is_pid_alive(pid),
+            "stop() must not signal a PID that was recycled"
+        );
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     /// 12. CUDA error detection in stderr triggers the daemon error notifier

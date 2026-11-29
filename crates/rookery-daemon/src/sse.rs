@@ -233,6 +233,7 @@ mod tests {
     #[tokio::test]
     async fn test_sse_initial_state_event_on_connect_running() {
         let running_info = BackendInfo {
+            start_ticks: None,
             pid: Some(12345),
             container_id: None,
             port: 8081,

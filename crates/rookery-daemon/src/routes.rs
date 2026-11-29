@@ -2351,6 +2351,7 @@ mod tests {
     #[test]
     fn test_status_response_includes_backend_when_running() {
         let state = rookery_core::state::ServerState::Running {
+            start_ticks: None,
             profile: "test".into(),
             pid: 1234,
             port: 8081,
@@ -2455,6 +2456,7 @@ mod tests {
     #[test]
     fn test_status_from_state_running() {
         let state = rookery_core::state::ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: 42,
             port: 8081,
@@ -2571,6 +2573,7 @@ mod tests {
     #[test]
     fn test_status_json_running_includes_backend_field() {
         let state = rookery_core::state::ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: 1234,
             port: 8081,
@@ -2596,6 +2599,7 @@ mod tests {
     #[test]
     fn test_status_json_running_vllm_includes_backend_field() {
         let state = rookery_core::state::ServerState::Running {
+            start_ticks: None,
             profile: "vllm_prod".into(),
             pid: 0,
             port: 8081,
@@ -3335,6 +3339,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_status_when_running() {
             let running_info = BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 8081,
@@ -3394,6 +3399,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_metrics_when_running() {
             let running_info = BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 8081,
@@ -3637,6 +3643,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_start_idempotent_same_profile() {
             let running_info = BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 8081,
@@ -3676,6 +3683,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_stop_when_running() {
             let running_info = BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 8081,
@@ -3761,6 +3769,7 @@ mod tests {
                     running: std::sync::atomic::AtomicBool::new(true),
                     survives,
                     info: BackendInfo {
+                        start_ticks: None,
                         pid: Some(4242),
                         container_id: None,
                         port: 19876,
@@ -3810,6 +3819,7 @@ mod tests {
             async fn to_server_state(&self) -> rookery_core::state::ServerState {
                 if self.running.load(std::sync::atomic::Ordering::SeqCst) {
                     rookery_core::state::ServerState::Running {
+                        start_ticks: None,
                         profile: self.info.profile.clone(),
                         pid: self.info.pid.unwrap_or(0),
                         port: self.info.port,
@@ -3898,6 +3908,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_sleep_when_running() {
             let running_info = BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 8081,
@@ -4302,6 +4313,7 @@ mod tests {
         /// Helper: create a MockBackend running on a given port.
         fn mock_backend_on_port(port: u16) -> MockBackend {
             MockBackend::running_with(BackendInfo {
+                start_ticks: None,
                 pid: Some(99999),
                 container_id: None,
                 port,
@@ -4637,6 +4649,7 @@ mod tests {
         #[tokio::test]
         async fn test_route_metrics_chat_error_counter_increments() {
             let backend = MockBackend::running_with(BackendInfo {
+                start_ticks: None,
                 pid: Some(12345),
                 container_id: None,
                 port: 9,

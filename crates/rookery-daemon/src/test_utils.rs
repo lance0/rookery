@@ -71,6 +71,7 @@ impl InferenceBackend for MockBackend {
             .unwrap_or(BackendType::LlamaServer);
         let port = config.profiles.get(profile).map(|p| p.port).unwrap_or(0);
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(99999),
             container_id: None,
             port,
@@ -110,6 +111,7 @@ impl InferenceBackend for MockBackend {
             && let Some(info) = self.info.lock().await.as_ref()
         {
             return ServerState::Running {
+                start_ticks: None,
                 profile: info.profile.clone(),
                 pid: info.pid.unwrap_or(0),
                 port: info.port,
