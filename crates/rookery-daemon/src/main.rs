@@ -59,17 +59,20 @@ async fn acquire_shutdown_op_lock(op_lock: &Mutex<()>) -> Option<tokio::sync::Mu
 async fn reconciled_backend_alive(
     backend_type: rookery_core::config::BackendType,
     running_pid: u32,
-    backend: &dyn InferenceBackend,
+    _backend: &dyn InferenceBackend,
 ) -> bool {
     match backend_type {
         rookery_core::config::BackendType::LlamaServer => {
             rookery_engine::process::is_pid_alive(running_pid)
         }
-        // Container-backed backends have no host PID to probe, so liveness is a
-        // container query rather than a /proc check.
-        rookery_core::config::BackendType::Vllm | rookery_core::config::BackendType::Sglang => {
-            backend.is_running().await
-        }
+        // Container-backed backends have no host PID to probe. The backend here
+        // is constructed fresh during reconciliation and does not learn its
+        // container_id/container_name until adopt() runs, so is_running() can
+        // only report "this instance owns nothing yet" -- it is NOT evidence
+        // that the persisted container is dead. Never pre-gate on it: adopt()
+        // verifies the recorded container identity, and the check_health /
+        // check_inference gates that follow decide liveness.
+        rookery_core::config::BackendType::Vllm | rookery_core::config::BackendType::Sglang => true,
     }
 }
 
@@ -1036,10 +1039,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reconciled_backend_alive_uses_backend_check_for_vllm_true() {
-        let backend = MockBackend { running: true };
+    async fn test_reconciled_backend_alive_does_not_pre_gate_vllm_on_fresh_backend() {
+        // A backend constructed during reconciliation has no container identity
+        // yet, so is_running() is false. Liveness must be left to adopt() and
+        // the health/inference gates, so this must still return true.
+        let backend = MockBackend { running: false };
         let alive = reconciled_backend_alive(BackendType::Vllm, 0, &backend).await;
-        assert!(alive, "vLLM reconciliation should use backend.is_running()");
+        assert!(
+            alive,
+            "vLLM reconciliation must not pre-gate on is_running() of a fresh backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconciled_backend_alive_does_not_pre_gate_sglang_on_fresh_backend() {
+        let backend = MockBackend { running: false };
+        let alive = reconciled_backend_alive(BackendType::Sglang, 0, &backend).await;
+        assert!(
+            alive,
+            "SGLang reconciliation must not pre-gate on is_running() of a fresh backend"
+        );
     }
 
     #[tokio::test]
@@ -1070,15 +1089,5 @@ mod tests {
         assert!(start.elapsed() >= SHUTDOWN_OP_LOCK_WAIT);
 
         drop(held);
-    }
-
-    #[tokio::test]
-    async fn test_reconciled_backend_alive_uses_backend_check_for_vllm_false() {
-        let backend = MockBackend { running: false };
-        let alive = reconciled_backend_alive(BackendType::Vllm, std::process::id(), &backend).await;
-        assert!(
-            !alive,
-            "vLLM reconciliation must ignore PID liveness and use backend.is_running()"
-        );
     }
 }

@@ -160,6 +160,21 @@ impl StatePersistence {
                     ServerState::Stopped
                 }
             }
+            ServerState::Running {
+                container_id,
+                backend_type: BackendType::Sglang,
+                ..
+            } => {
+                if container_id
+                    .as_deref()
+                    .is_some_and(|cid| !cid.trim().is_empty())
+                {
+                    state
+                } else {
+                    tracing::warn!("previous SGLang state missing container_id, resetting state");
+                    ServerState::Stopped
+                }
+            }
             ServerState::Starting { .. }
             | ServerState::Stopping { .. }
             | ServerState::Swapping { .. } => {
@@ -671,6 +686,56 @@ mod tests {
             command_line: vec![],
             exe_path: None,
             backend_type: BackendType::Vllm,
+            container_id: None,
+        };
+
+        let reconciled = persistence.reconcile(state);
+        assert!(matches!(reconciled, ServerState::Stopped));
+    }
+
+    // reconcile() preserves SGLang state when container identity is present.
+    // SGLang must reconcile exactly like vLLM: a container backend is only
+    // unrunnable if the daemon has no container identity to verify.
+    #[test]
+    fn test_reconcile_sglang_with_container_id_preserves_running_state() {
+        let persistence = StatePersistence::new();
+        let state = ServerState::Running {
+            start_ticks: None,
+            profile: "sglang_prod".into(),
+            pid: 999_999_999, // non-existent PID
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec![],
+            exe_path: None,
+            backend_type: BackendType::Sglang,
+            container_id: Some("abc123".into()),
+        };
+
+        let reconciled = persistence.reconcile(state);
+        assert!(
+            matches!(
+                reconciled,
+                ServerState::Running {
+                    backend_type: BackendType::Sglang,
+                    ..
+                }
+            ),
+            "reconcile should preserve SGLang running state for daemon verification, got {reconciled:?}"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_sglang_missing_container_id_returns_stopped() {
+        let persistence = StatePersistence::new();
+        let state = ServerState::Running {
+            profile: "sglang_prod".into(),
+            start_ticks: None,
+            pid: 0,
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec![],
+            exe_path: None,
+            backend_type: BackendType::Sglang,
             container_id: None,
         };
 
