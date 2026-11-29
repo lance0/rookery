@@ -177,6 +177,28 @@ min_p = 0.0                     # min-p sampling
 extra_args = ["--no-mmap"]      # additional llama-server args (optional)
 ```
 
+### Command Prefix
+
+`command_prefix` runs llama-server through another command for one profile,
+for example a wrapper script. It goes in the `[profiles.<name>.llama_server]`
+sub-table (the legacy flat form does not read it):
+
+```toml
+[profiles.qwen_fast.llama_server]
+command_prefix = ["/usr/local/bin/wrapper", "--some-flag"]
+```
+
+The profile then starts `/usr/local/bin/wrapper --some-flag /path/to/llama-server -m ... --port ...`.
+The first element must be an absolute path to an existing file, since the daemon
+usually runs under systemd with a minimal `PATH`. An empty or absent prefix runs
+llama-server directly.
+
+The wrapper should `exec` llama-server, or at least forward signals to it.
+Rookery tracks and stops the PID it spawned, which is the wrapper; a wrapper
+that keeps llama-server as a separate child process will not pass `SIGTERM`
+along on its own, and after a daemon restart rookery kills that child as an
+orphan llama-server.
+
 ### KV Cache Quantization
 
 | Type | Quality | VRAM Usage | Notes |

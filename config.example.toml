@@ -69,6 +69,9 @@ temp = 0.7
 top_p = 0.8
 top_k = 20
 min_p = 0.0
+# Run llama-server through a wrapper for this profile only. The first element
+# must be an absolute path. See docs/configuration.md.
+# command_prefix = ["/usr/local/bin/wrapper", "--some-flag"]
 
 [profiles.qwen_thinking]
 model = "qwen35"

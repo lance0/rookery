@@ -96,7 +96,8 @@ impl ProcessManager {
         tracing::info!(profile = profile_name, "starting llama-server");
         tracing::debug!(args = ?args, "command line");
 
-        // args[0] is the binary, rest are arguments
+        // args[0] is the program to exec: llama-server, or the first element
+        // of the profile's command_prefix.
         let (binary, cmd_args) = args.split_first().ok_or_else(|| {
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -130,7 +131,11 @@ impl ProcessManager {
             profile: profile_name.to_string(),
             started_at: Utc::now(),
             command_line: args.clone(),
-            exe_path: config.llama_server.clone(),
+            // With a command_prefix the spawned process is the wrapper (or its
+            // interpreter), not llama-server. spawn() returns after exec, so the
+            // link already names the real executable that adoption will see.
+            exe_path: std::fs::read_link(format!("/proc/{pid}/exe"))
+                .unwrap_or_else(|_| config.llama_server.clone()),
         };
 
         // Capture stdout/stderr into log buffer
@@ -431,7 +436,10 @@ mod tests {
         assert!(info.pid > 0, "PID should be positive");
         assert_eq!(info.port, 19001, "port should match profile config");
         assert_eq!(info.profile, "test", "profile name should match");
-        assert_eq!(info.exe_path, PathBuf::from(&script));
+        // The script is interpreted, so the recorded exe is the shell that runs
+        // it, the same way a wrapper in command_prefix would be recorded.
+        assert_ne!(info.exe_path, PathBuf::from(&script));
+        assert!(info.exe_path.is_absolute() && info.exe_path.exists());
         assert!(
             !info.command_line.is_empty(),
             "command_line should be populated"
