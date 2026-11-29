@@ -740,17 +740,19 @@ mod tests {
 
 // --- Backend-aware release tracking ---
 
-/// The upstream repo for a backend.
+/// The upstream repo for a backend, or `None` when it has no release feed.
 ///
 /// Only the running backend's repo is worth checking: a box serving SGLang does
 /// not care that llama.cpp shipped a build an hour ago, and showing three rows
 /// where two are inert trains you to ignore the panel.
-pub fn repo_for_backend(backend: rookery_core::config::BackendType) -> &'static str {
+pub fn repo_for_backend(backend: rookery_core::config::BackendType) -> Option<&'static str> {
     use rookery_core::config::BackendType as B;
     match backend {
-        B::LlamaServer => "ggml-org/llama.cpp",
-        B::Vllm => "vllm-project/vllm",
-        B::Sglang => "sgl-project/sglang",
+        B::LlamaServer => Some("ggml-org/llama.cpp"),
+        B::Vllm => Some("vllm-project/vllm"),
+        B::Sglang => Some("sgl-project/sglang"),
+        // An arbitrary command has no upstream to compare against.
+        B::Command => None,
     }
 }
 
@@ -823,10 +825,17 @@ mod backend_release_tests {
     fn maps_each_backend_to_its_own_upstream() {
         assert_eq!(
             repo_for_backend(BackendType::LlamaServer),
-            "ggml-org/llama.cpp"
+            Some("ggml-org/llama.cpp")
         );
-        assert_eq!(repo_for_backend(BackendType::Vllm), "vllm-project/vllm");
-        assert_eq!(repo_for_backend(BackendType::Sglang), "sgl-project/sglang");
+        assert_eq!(
+            repo_for_backend(BackendType::Vllm),
+            Some("vllm-project/vllm")
+        );
+        assert_eq!(
+            repo_for_backend(BackendType::Sglang),
+            Some("sgl-project/sglang")
+        );
+        assert_eq!(repo_for_backend(BackendType::Command), None);
     }
 
     /// The exact string our running SGLang reports.

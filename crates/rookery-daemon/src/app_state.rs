@@ -184,16 +184,21 @@ impl AppState {
             return Err(StartServerError::Start(e.to_string()));
         }
 
-        let port = config
+        let (port, health_path) = config
             .profiles
             .get(profile_name)
-            .map(|p| p.port)
-            .unwrap_or(8081);
+            .map_or((8081, "/health".to_string()), |p| {
+                (p.port, p.health_path().to_string())
+            });
         drop(backend);
         drop(config);
 
-        match rookery_engine::health::wait_for_health(port, std::time::Duration::from_secs(120))
-            .await
+        match rookery_engine::health::wait_for_health_at(
+            port,
+            &health_path,
+            std::time::Duration::from_secs(120),
+        )
+        .await
         {
             Ok(()) => {
                 let server_state = self.backend.lock().await.to_server_state().await;

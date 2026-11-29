@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rookery_core::config::Config;
+use rookery_core::config::{BackendType, Config};
 use rookery_core::error::{Error, Result};
 use rookery_core::state::ServerState;
 use std::path::PathBuf;
@@ -66,6 +66,8 @@ pub struct ProcessManager {
     log_buffer: Arc<LogBuffer>,
     draining: AtomicBool,
     daemon_error_tx: Option<watch::Sender<Option<BackendErrorEvent>>>,
+    /// Reported in server state and CUDA error events.
+    backend_type: BackendType,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +97,14 @@ impl ProcessManager {
             log_buffer,
             draining: AtomicBool::new(false),
             daemon_error_tx,
+            backend_type: BackendType::LlamaServer,
         }
+    }
+
+    /// Supervise a process for a backend other than llama-server.
+    pub fn with_backend_type(mut self, backend_type: BackendType) -> Self {
+        self.backend_type = backend_type;
+        self
     }
 
     pub fn is_draining(&self) -> bool {
@@ -121,7 +130,7 @@ impl ProcessManager {
             .get(profile_name)
             .ok_or_else(|| Error::ProfileNotFound(profile_name.into()))?;
 
-        tracing::info!(profile = profile_name, "starting llama-server");
+        tracing::info!(profile = profile_name, backend = %self.backend_type, "starting server");
         tracing::debug!(args = ?args, "command line");
 
         // args[0] is the program to exec: llama-server, or the first element
@@ -133,13 +142,18 @@ impl ProcessManager {
             ))
         })?;
 
-        let mut child = Command::new(binary)
-            .args(cmd_args)
+        let mut cmd = Command::new(binary);
+        cmd.args(cmd_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(false) // we manage lifecycle explicitly
-            .spawn()
-            .map_err(Error::Io)?;
+            .kill_on_drop(false); // we manage lifecycle explicitly
+        if let Some(c) = &profile.command {
+            cmd.envs(&c.env);
+            if let Some(dir) = &c.workdir {
+                cmd.current_dir(dir);
+            }
+        }
+        let mut child = cmd.spawn().map_err(Error::Io)?;
 
         let pid = child
             .id()
@@ -163,7 +177,7 @@ impl ProcessManager {
             // interpreter), not llama-server. spawn() returns after exec, so the
             // link already names the real executable that adoption will see.
             exe_path: std::fs::read_link(format!("/proc/{pid}/exe"))
-                .unwrap_or_else(|_| config.llama_server.clone()),
+                .unwrap_or_else(|_| PathBuf::from(binary)),
             start_ticks: pid_start_ticks(pid),
         };
 
@@ -172,6 +186,7 @@ impl ProcessManager {
         if let Some(stderr) = child.stderr.take() {
             let buf = log_buf.clone();
             let daemon_error_tx = self.daemon_error_tx.clone();
+            let backend_type = self.backend_type;
             tokio::spawn(async move {
                 let reader = BufReader::new(stderr);
                 let mut lines = reader.lines();
@@ -182,7 +197,7 @@ impl ProcessManager {
                         tracing::error!("CUDA error detected in stderr: {line}");
                         if let Some(tx) = &daemon_error_tx {
                             let _ = tx.send(Some(BackendErrorEvent {
-                                backend_type: rookery_core::config::BackendType::LlamaServer,
+                                backend_type,
                                 pid: Some(pid),
                                 container_id: None,
                             }));
@@ -341,6 +356,20 @@ impl ProcessManager {
         self.info.lock().await.clone()
     }
 
+    /// Re-read `/proc/<pid>/exe` into `exe_path`.
+    ///
+    /// A wrapper script that ends in `exec <server>` is still the shell when
+    /// spawn() returns, so the link read there names the interpreter. Once the
+    /// server answers health the exec has happened, and adoption after a daemon
+    /// restart must look for the server, not the shell that is long gone.
+    pub async fn refresh_exe_path(&self) {
+        if let Some(info) = self.info.lock().await.as_mut()
+            && let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", info.pid))
+        {
+            info.exe_path = exe;
+        }
+    }
+
     pub async fn to_server_state(&self) -> ServerState {
         let alive = self.is_running().await;
         let info = self.info.lock().await.clone();
@@ -366,7 +395,7 @@ impl ProcessManager {
                     command_line: info.command_line,
                     exe_path: Some(info.exe_path),
                     start_ticks: info.start_ticks,
-                    backend_type: rookery_core::config::BackendType::LlamaServer,
+                    backend_type: self.backend_type,
                     container_id: None,
                 }
             }
@@ -409,6 +438,7 @@ mod tests {
                 "test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port,
                     llama_server: None,
@@ -1038,6 +1068,75 @@ mod tests {
             "ggml_cuda_error should notify the daemon error channel"
         );
         assert!(cuda_rx.borrow().is_some());
+
+        pm.stop().await.unwrap();
+    }
+
+    /// A `[command]` profile: argv runs verbatim, with its env and workdir applied.
+    #[tokio::test]
+    async fn test_command_profile_applies_env_and_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("serve.sh");
+        write_test_script(
+            &script_path,
+            "#!/bin/sh\necho \"var=$ROOKERY_TEST_VAR arg=$1\"\necho \"cwd=$(pwd -P)\"\nexec sleep 300\n",
+        );
+        let script = script_path.to_str().unwrap().to_string();
+
+        let mut config = make_test_config("", 19020);
+        let profile = config.profiles.get_mut("test").unwrap();
+        profile.model = String::new();
+        profile.command = Some(rookery_core::config::CommandConfig {
+            argv: vec![script.clone(), "serve".into()],
+            env: [("ROOKERY_TEST_VAR".to_string(), "hello".to_string())].into(),
+            workdir: Some(workdir.path().to_path_buf()),
+            health_path: "/health".into(),
+            startup_timeout_secs: 5,
+        });
+
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let pm = ProcessManager::new(log_buffer.clone()).with_backend_type(BackendType::Command);
+        let info = pm
+            .start(&config, "test")
+            .await
+            .expect("start should succeed");
+        assert_eq!(info.command_line, vec![script, "serve".to_string()]);
+
+        let cwd = std::fs::canonicalize(workdir.path()).unwrap();
+        let want_cwd = format!("cwd={}", cwd.display());
+        let mut lines = Vec::new();
+        for _ in 0..30 {
+            lines = log_buffer.last_n(10);
+            if lines.iter().any(|l| l.starts_with("cwd=")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            lines.iter().any(|l| l == "var=hello arg=serve"),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&want_cwd), "{lines:?}");
+
+        // After the script's exec, the PID is `sleep`, not the shell.
+        let mut exe = PathBuf::new();
+        for _ in 0..30 {
+            pm.refresh_exe_path().await;
+            exe = pm.process_info().await.unwrap().exe_path;
+            if exe.to_string_lossy().contains("sleep") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(exe.to_string_lossy().contains("sleep"), "{exe:?}");
+
+        match pm.to_server_state().await {
+            ServerState::Running { backend_type, .. } => {
+                assert_eq!(backend_type, BackendType::Command)
+            }
+            other => panic!("expected Running, got {other:?}"),
+        }
 
         pm.stop().await.unwrap();
     }

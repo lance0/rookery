@@ -73,15 +73,25 @@ async fn run_canary_check_inner(
             return false;
         }
         let current = state.current_state().await;
-        let (_, port) = match current {
+        let (profile, port) = match current {
             rookery_core::state::ServerState::Running {
                 ref profile, port, ..
             } => (profile.clone(), port),
             _ => return false,
         };
+        let health_path = state
+            .config
+            .read()
+            .await
+            .profiles
+            .get(&profile)
+            .and_then(|p| p.command.as_ref())
+            .map(|c| c.health_path.clone());
 
         // Skip canary if all slots are busy — server is healthy but processing
-        if rookery_engine::health::check_slots_busy(port, CANARY_TIMEOUT).await {
+        if rookery_engine::health::check_slots_busy(port, health_path.as_deref(), CANARY_TIMEOUT)
+            .await
+        {
             tracing::debug!(port, "inference canary skipped: all slots busy");
             return false;
         }
@@ -106,10 +116,11 @@ async fn run_canary_check_inner(
         // a concurrency of one it holds the only slot for the whole generation.
         // Re-check before the retry and again before the restart, so a request
         // that arrived during the canary's own timeout window is not killed.
-        // `check_slots_busy` returns false when neither the llama.cpp nor the
-        // SGLang busy endpoint answers, so a wedged server still falls through
-        // and restarts.
-        if rookery_engine::health::check_slots_busy(port, CANARY_TIMEOUT).await {
+        // `check_slots_busy` returns false when no busy endpoint answers, so a
+        // wedged server still falls through and restarts.
+        if rookery_engine::health::check_slots_busy(port, health_path.as_deref(), CANARY_TIMEOUT)
+            .await
+        {
             tracing::debug!(port, "inference canary retry skipped: all slots busy");
             return false;
         }
@@ -119,7 +130,9 @@ async fn run_canary_check_inner(
             return false;
         }
 
-        if rookery_engine::health::check_slots_busy(port, CANARY_TIMEOUT).await {
+        if rookery_engine::health::check_slots_busy(port, health_path.as_deref(), CANARY_TIMEOUT)
+            .await
+        {
             tracing::warn!(
                 port,
                 "inference canary failed twice but all slots busy, skipping restart"
@@ -526,6 +539,7 @@ mod tests {
                 "test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port,
                     llama_server: None,

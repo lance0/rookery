@@ -479,6 +479,7 @@ pub async fn post_swap(
             Some(state.cuda_error_tx.clone()),
         )?;
         let port = profile.port;
+        let health_path = profile.health_path().to_string();
 
         // Start the new backend.
         // If this fails, the old backend (already stopped) stays in AppState
@@ -491,8 +492,12 @@ pub async fn post_swap(
         state.agent_manager.set_dependency_bounce_suppressed(false);
 
         // Wait for health with 120s timeout
-        match rookery_engine::health::wait_for_health(port, std::time::Duration::from_secs(120))
-            .await
+        match rookery_engine::health::wait_for_health_at(
+            port,
+            &health_path,
+            std::time::Duration::from_secs(120),
+        )
+        .await
         {
             Ok(()) => Ok(state.backend.lock().await.to_server_state().await),
             Err(e) => {
@@ -2332,7 +2337,11 @@ pub async fn get_releases(State(state): State<Arc<AppState>>) -> Json<serde_json
                 .map(|p| p.backend_type())
                 .unwrap_or_default(),
         };
-        rookery_engine::releases::repo_for_backend(backend)
+        match rookery_engine::releases::repo_for_backend(backend) {
+            Some(repo) => repo,
+            // No release feed for this backend: nothing to show.
+            None => return Json(serde_json::json!({ "repos": [] })),
+        }
     };
 
     let cache = state.release_cache.read().await;
@@ -2815,6 +2824,7 @@ mod tests {
                     "llama_fast".into(),
                     Profile {
                         sglang: None,
+                        command: None,
                         model: "model_a".into(),
                         port: 8081,
                         llama_server: None,
@@ -2843,6 +2853,7 @@ mod tests {
                     "vllm_prod".into(),
                     Profile {
                         sglang: None,
+                        command: None,
                         model: "model_b".into(),
                         port: 8081,
                         llama_server: None,
@@ -2955,6 +2966,7 @@ mod tests {
         // A vLLM profile with estimated_vram_mb on the model
         let vllm_profile = Profile {
             sglang: None,
+            command: None,
             model: "test_model".into(),
             port: 8081,
             llama_server: None,
@@ -2992,6 +3004,7 @@ mod tests {
         // A llama-server profile
         let llama_profile = Profile {
             sglang: None,
+            command: None,
             model: "test_model".into(),
             port: 8081,
             llama_server: None,
@@ -3104,6 +3117,7 @@ mod tests {
                 "bad_vllm".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "nonexistent_model".into(), // references missing model
                     port: 8081,
                     llama_server: None,
@@ -3184,6 +3198,7 @@ mod tests {
                 "llama_profile".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "m".into(),
                     port: 8081,
                     llama_server: None,
@@ -3822,6 +3837,7 @@ mod tests {
         fn vllm_test_profile() -> rookery_core::config::Profile {
             rookery_core::config::Profile {
                 sglang: None,
+                command: None,
                 model: "test_model".into(),
                 port: 19877,
                 llama_server: None,
@@ -4675,6 +4691,7 @@ mod tests {
                     "other".into(),
                     rookery_core::config::Profile {
                         sglang: None,
+                        command: None,
                         model: "test_model".into(),
                         port: mock_port,
                         llama_server: None,
@@ -6588,7 +6605,7 @@ mod releases_view_tests {
             (BackendType::Sglang, "sgl-project/sglang"),
             (BackendType::Vllm, "vllm-project/vllm"),
         ] {
-            let repo = repo_for_backend(backend);
+            let repo = repo_for_backend(backend).unwrap();
             let hits: Vec<_> = cached.iter().filter(|r| **r == repo).collect();
             assert_eq!(hits.len(), 1, "{backend:?} must select exactly one repo");
             assert_eq!(*hits[0], expected);
