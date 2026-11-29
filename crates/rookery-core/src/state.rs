@@ -135,7 +135,7 @@ impl StatePersistence {
                 pid,
                 exe_path,
                 start_ticks,
-                backend_type: BackendType::LlamaServer,
+                backend_type: BackendType::LlamaServer | BackendType::Command,
                 ..
             } => {
                 if is_process_alive(*pid, exe_path.as_deref(), *start_ticks) {

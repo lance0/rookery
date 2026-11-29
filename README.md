@@ -1,6 +1,6 @@
 # rookery
 
-Local inference command center. Manage llama-server, SGLang and vLLM backends, hot-swap models, monitor GPU, run agents, and browse models — all from one daemon + CLI + live dashboard.
+Local inference command center. Manage llama-server, SGLang, vLLM and custom server backends, hot-swap models, monitor GPU, run agents, and browse models — all from one daemon + CLI + live dashboard.
 
 [![CI](https://github.com/lance0/rookery/actions/workflows/ci.yml/badge.svg)](https://github.com/lance0/rookery/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
@@ -49,7 +49,7 @@ See [Installation](#installation) below for setup instructions.
 
 ## Features
 
-- **Multi-backend** — manage llama-server (GGUF), SGLang (NVFP4/FP8, speculative decoding, Docker) and vLLM (safetensors, AWQ, GPTQ, NVFP4) from the same config. `rookery swap` crosses engines: it stops a local process and starts a container, or the reverse, on the same port
+- **Multi-backend** — manage llama-server (GGUF), SGLang (NVFP4/FP8, speculative decoding, Docker) and vLLM (safetensors, AWQ, GPTQ, NVFP4) from the same config, plus any other OpenAI-compatible server run as a plain command. `rookery swap` crosses engines: it stops a local process and starts a container, or the reverse, on the same port
 - **Hot-swap** — `rookery swap <profile>` stops the running backend and brings up another one, draining in-flight requests first. The daemon, its agents, and your open dashboard all stay up
 - **Config reload** — `rookery reload` re-reads `config.toml` in place, so adding a profile or repointing a model costs neither a daemon restart nor a model reload: the running backend and the running agents are left untouched. A config that fails to parse or validate is rejected and the daemon keeps the old one
 - **Live dashboard** — Leptos WASM frontend with 7 tabs: Overview, Settings, Agents, Chat, Bench, Logs, Models
@@ -324,7 +324,7 @@ Two binaries:
 - **`rookeryd`** — long-running daemon (axum REST API + embedded dashboard)
 - **`rookery`** — thin CLI that talks to the daemon over HTTP
 
-The daemon reconciles persisted state on startup, adopts orphan processes, auto-starts configured agents, and cleans up stale llama-servers. The `InferenceBackend` trait abstracts over llama-server (a supervised local process) and the container backends, SGLang and vLLM. Container backends have no host PID: liveness is a `docker inspect`, identity is the container ID, and adoption on daemon restart verifies the running container against the recorded one.
+The daemon reconciles persisted state on startup, adopts orphan processes, auto-starts configured agents, and cleans up stale llama-servers. The `InferenceBackend` trait abstracts over the supervised local processes (llama-server and the generic command backend) and the container backends, SGLang and vLLM. Container backends have no host PID: liveness is a `docker inspect`, identity is the container ID, and adoption on daemon restart verifies the running container against the recorded one.
 
 ## Platform Support
 

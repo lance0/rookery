@@ -174,7 +174,8 @@ async fn reconciled_backend_alive(
     _backend: &dyn InferenceBackend,
 ) -> bool {
     match backend_type {
-        rookery_core::config::BackendType::LlamaServer => {
+        rookery_core::config::BackendType::LlamaServer
+        | rookery_core::config::BackendType::Command => {
             rookery_engine::process::is_pid_alive(running_pid)
         }
         // Container-backed backends have no host PID to probe. The backend here
@@ -394,8 +395,9 @@ async fn main() {
                                 "adopted backend is no longer running, marking stopped"
                             );
                             final_state = ServerState::Stopped;
-                        } else if rookery_engine::health::check_health(
+                        } else if rookery_engine::health::check_health_at(
                             port,
+                            profile_cfg.health_path(),
                             std::time::Duration::from_secs(3),
                         )
                         .await
@@ -417,7 +419,8 @@ async fn main() {
 
                                 let adopt_info = BackendInfo {
                                     pid: match backend_type {
-                                        rookery_core::config::BackendType::LlamaServer => {
+                                        rookery_core::config::BackendType::LlamaServer
+                                        | rookery_core::config::BackendType::Command => {
                                             Some(running_pid)
                                         }
                                         // Container-backed: identity is the
@@ -891,11 +894,12 @@ async fn main() {
                 };
                 (backend, port)
             };
-            let active_repo = releases::repo_for_backend(active_backend);
-
             // Container backends report their own version; only llama.cpp needs
-            // the /props-plus-binary-banner dance below.
-            if active_backend != rookery_core::config::BackendType::LlamaServer {
+            // the /props-plus-binary-banner dance below. A command backend has
+            // no release feed, so neither branch runs for it.
+            if let Some(active_repo) = releases::repo_for_backend(active_backend)
+                && active_backend != rookery_core::config::BackendType::LlamaServer
+            {
                 let current_version = match active_backend {
                     rookery_core::config::BackendType::Sglang => {
                         releases::detect_sglang_version(active_port).await.ok()

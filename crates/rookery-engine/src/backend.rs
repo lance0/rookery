@@ -275,14 +275,14 @@ impl LlamaServerBackend {
 }
 
 /// Convert a `ProcessInfo` (engine-internal) to a `BackendInfo` (trait-level).
-fn process_info_to_backend_info(info: &ProcessInfo) -> BackendInfo {
+fn process_info_to_backend_info(info: &ProcessInfo, backend_type: BackendType) -> BackendInfo {
     BackendInfo {
         pid: Some(info.pid),
         container_id: None,
         port: info.port,
         profile: info.profile.clone(),
         started_at: info.started_at,
-        backend_type: BackendType::LlamaServer,
+        backend_type,
         command_line: info.command_line.clone(),
         exe_path: Some(info.exe_path.clone()),
         start_ticks: info.start_ticks,
@@ -315,7 +315,10 @@ impl InferenceBackend for LlamaServerBackend {
 
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         let info = self.process_manager.start(config, profile).await?;
-        Ok(process_info_to_backend_info(&info))
+        Ok(process_info_to_backend_info(
+            &info,
+            BackendType::LlamaServer,
+        ))
     }
 
     async fn stop(&self) -> Result<()> {
@@ -331,7 +334,106 @@ impl InferenceBackend for LlamaServerBackend {
             .process_info()
             .await
             .as_ref()
-            .map(process_info_to_backend_info)
+            .map(|i| process_info_to_backend_info(i, BackendType::LlamaServer))
+    }
+
+    async fn adopt(&self, info: BackendInfo) -> Result<()> {
+        let process_info = backend_info_to_process_info(&info)?;
+        self.process_manager.adopt(process_info).await;
+        Ok(())
+    }
+
+    async fn to_server_state(&self) -> ServerState {
+        self.process_manager.to_server_state().await
+    }
+
+    fn is_draining(&self) -> bool {
+        self.process_manager.is_draining()
+    }
+
+    fn set_draining(&self, draining: bool) {
+        self.process_manager.set_draining(draining);
+    }
+}
+
+// ── CommandBackend ────────────────────────────────────────────────────
+
+/// Runs a profile's `[command]` argv as a supervised local process.
+///
+/// Same `ProcessManager` as llama-server, so logs, CUDA-error detection,
+/// SIGTERM-then-SIGKILL and adoption all behave identically. The difference is
+/// readiness: `start()` waits for the profile's `health_path` for its own
+/// `startup_timeout_secs`, because the daemon's 120 s post-start wait is sized
+/// for llama-server and a multi-GB load routinely outlasts it.
+pub struct CommandBackend {
+    process_manager: ProcessManager,
+}
+
+impl CommandBackend {
+    pub fn new_with_error_notifier(
+        log_buffer: Arc<LogBuffer>,
+        daemon_error_tx: Option<watch::Sender<Option<BackendErrorEvent>>>,
+    ) -> Self {
+        Self {
+            process_manager: ProcessManager::new_with_error_notifier(log_buffer, daemon_error_tx)
+                .with_backend_type(BackendType::Command),
+        }
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for CommandBackend {
+    async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
+        let prof = config
+            .profiles
+            .get(profile)
+            .ok_or_else(|| Error::ProfileNotFound(profile.into()))?;
+        let cmd = prof.command.as_ref().ok_or_else(|| {
+            Error::ConfigValidation(format!("profile '{profile}' has no command sub-table"))
+        })?;
+        let timeout = std::time::Duration::from_secs(cmd.startup_timeout_secs);
+
+        self.process_manager.start(config, profile).await?;
+
+        // Fail as soon as the process dies rather than polling a dead port for
+        // the whole startup timeout.
+        let exited = async {
+            while self.process_manager.is_running().await {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        };
+        let failure = tokio::select! {
+            r = health::wait_for_health_at(prof.port, &cmd.health_path, timeout) => r.err().map(|e| e.to_string()),
+            () = exited => Some("process exited before becoming healthy".to_string()),
+        };
+        if let Some(e) = failure {
+            let _ = self.process_manager.stop().await;
+            return Err(Error::ConfigValidation(format!(
+                "command backend for profile '{profile}' did not become healthy on {}: {e}",
+                cmd.health_path
+            )));
+        }
+
+        self.process_manager.refresh_exe_path().await;
+        self.process_info()
+            .await
+            .ok_or_else(|| Error::Io(std::io::Error::other("process info missing after start")))
+    }
+
+    async fn stop(&self) -> Result<()> {
+        self.process_manager.stop().await
+    }
+
+    async fn is_running(&self) -> bool {
+        self.process_manager.is_running().await
+    }
+
+    async fn process_info(&self) -> Option<BackendInfo> {
+        self.process_manager
+            .process_info()
+            .await
+            .as_ref()
+            .map(|i| process_info_to_backend_info(i, BackendType::Command))
     }
 
     async fn adopt(&self, info: BackendInfo) -> Result<()> {
@@ -1542,8 +1644,8 @@ impl InferenceBackend for SglangBackend {
 
 /// Create the appropriate backend implementation based on the profile's backend type.
 ///
-/// Returns `LlamaServerBackend` for `LlamaServer` profiles,
-/// `VllmBackend` for `Vllm`, and `SglangBackend` for `Sglang`.
+/// Returns `LlamaServerBackend` for `LlamaServer` profiles, `VllmBackend` for
+/// `Vllm`, `SglangBackend` for `Sglang`, and `CommandBackend` for `Command`.
 pub fn create_backend(
     profile: &Profile,
     log_buffer: Arc<LogBuffer>,
@@ -1571,6 +1673,10 @@ pub fn create_backend_with_error_notifier(
             )))
         }
         BackendType::Sglang => Ok(Box::new(SglangBackend::new_with_error_notifier(
+            log_buffer,
+            daemon_error_tx,
+        ))),
+        BackendType::Command => Ok(Box::new(CommandBackend::new_with_error_notifier(
             log_buffer,
             daemon_error_tx,
         ))),
@@ -1908,6 +2014,7 @@ mod tests {
             llama_server: None,
             vllm: None,
             sglang: None,
+            command: None,
             ctx_size: 4096,
             threads: 4,
             threads_batch: 24,
@@ -1944,6 +2051,7 @@ mod tests {
 
         let profile = Profile {
             sglang: None,
+            command: None,
             model: "test".into(),
             port: 8081,
             llama_server: None,
@@ -1998,7 +2106,7 @@ mod tests {
             exe_path: PathBuf::from("/usr/bin/llama-server"),
         };
 
-        let binfo = process_info_to_backend_info(&pinfo);
+        let binfo = process_info_to_backend_info(&pinfo, BackendType::LlamaServer);
         assert_eq!(binfo.pid, Some(42));
         assert_eq!(binfo.container_id, None);
         assert_eq!(binfo.port, 8081);
@@ -2385,6 +2493,7 @@ mod tests {
                 "vllm_test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port: 19999,
                     llama_server: None,
@@ -2501,6 +2610,7 @@ mod tests {
                 "vllm_test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port: 19999,
                     llama_server: None,
@@ -2852,6 +2962,7 @@ mod tests {
                 "vllm_test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port: 19999,
                     llama_server: None,
@@ -3131,6 +3242,7 @@ mod tests {
                 "bad".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "nonexistent".into(), // <-- references missing model
                     port: 8081,
                     llama_server: None,
@@ -3269,6 +3381,7 @@ mod tests {
                 "vllm_test".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "test_model".into(),
                     port: 19998,
                     llama_server: None,
@@ -3471,6 +3584,7 @@ mod tests {
                     llama_server: None,
                     vllm: None,
                     sglang: None,
+                    command: None,
                     ctx_size: 1024,
                     threads: 1,
                     threads_batch: 1,
@@ -3866,6 +3980,7 @@ mod tests {
             llama_server: None,
             vllm: None,
             sglang: None,
+            command: None,
             ctx_size: 4096,
             threads: 4,
             threads_batch: 24,
@@ -3898,6 +4013,7 @@ mod tests {
         // VllmBackend profile
         let vllm_profile = Profile {
             sglang: None,
+            command: None,
             model: "test".into(),
             port: 8082,
             llama_server: None,
@@ -3999,6 +4115,7 @@ mod tests {
                 "integration_vllm".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "opt_125m".into(),
                     port,
                     llama_server: None,
@@ -4362,6 +4479,7 @@ mod sglang_tests {
             llama_server: None,
             vllm: None,
             sglang: None,
+            command: None,
             ctx_size: 4096,
             threads: 4,
             threads_batch: 24,
@@ -4724,5 +4842,96 @@ mod sglang_tests {
         mock.shutdown().await;
 
         assert!(matches!(outcome, HealthWait::Healthy), "got {outcome:?}");
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+    use crate::test_utils::MockLlamaServer;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A config whose only profile runs `script`. The script stands in for the
+    /// server process; a mock HTTP server on `port` stands in for its API.
+    fn config_for(script: &std::path::Path, port: u16, startup_timeout_secs: u64) -> Config {
+        toml::from_str(&format!(
+            "default_profile = \"native\"\n[profiles.native]\nport = {port}\n\
+             [profiles.native.command]\nargv = [\"{}\"]\n\
+             startup_timeout_secs = {startup_timeout_secs}\n",
+            script.display()
+        ))
+        .unwrap()
+    }
+
+    fn script(dir: &tempfile::TempDir, body: &str) -> PathBuf {
+        use std::io::Write;
+        let path = dir.path().join("serve.sh");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        // Same ETXTBSY guard as process.rs's write_test_script.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        path
+    }
+
+    fn backend() -> CommandBackend {
+        CommandBackend::new_with_error_notifier(Arc::new(LogBuffer::new(100)), None)
+    }
+
+    #[tokio::test]
+    async fn test_command_backend_starts_once_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockLlamaServer::start().await;
+        let config = config_for(&script(&dir, "exec sleep 300"), server.port(), 5);
+        let b = backend();
+
+        let info = b.start(&config, "native").await.expect("start");
+        assert_eq!(info.backend_type, BackendType::Command);
+        assert!(info.pid.is_some());
+        assert!(matches!(
+            b.to_server_state().await,
+            ServerState::Running {
+                backend_type: BackendType::Command,
+                ..
+            }
+        ));
+
+        b.stop().await.unwrap();
+        assert!(!b.is_running().await);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_command_backend_fails_fast_when_process_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing listens on this port, so only the exit can end the wait.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = config_for(&script(&dir, "exit 1"), port, 60);
+
+        let started = std::time::Instant::now();
+        let err = backend().start(&config, "native").await.unwrap_err();
+        assert!(err.to_string().contains("exited"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn test_command_backend_stops_process_on_health_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = config_for(&script(&dir, "exec sleep 300"), port, 1);
+        let b = backend();
+
+        assert!(b.start(&config, "native").await.is_err());
+        assert!(
+            !b.is_running().await,
+            "an unhealthy start must not leave the process running"
+        );
     }
 }

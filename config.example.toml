@@ -217,3 +217,20 @@ data_dir = "/path/to/agent/data"
 # tool_call_parser = "qwen3_coder"
 # language_model_only = true         # drops the vision tower, worth ~24K tokens
 # hf_cache = "/path/to/hf/cache"   # optional; defaults to $HF_HOME, else ~/.cache/huggingface
+
+# ── Command backend ───────────────────────────────────────────────────
+#
+# Any OpenAI-compatible server run as a local process. The presence of a
+# [profiles.<name>.command] sub-table selects it. argv runs verbatim, so the
+# listen port must be passed in argv or env and match the profile's port.
+# `model` is optional here; set it only to get the VRAM capacity gate.
+#
+# [profiles.native]
+# port = 8090
+#
+# [profiles.native.command]
+# argv = ["/opt/myserver/bin/serve"]          # argv[0] must be an absolute path
+# env = { MODEL_DIR = "/srv/models/my-model", PORT = "8090" }
+# workdir = "/opt/myserver"                    # optional
+# health_path = "/health"                      # default
+# startup_timeout_secs = 300                   # default; raise for slow loads

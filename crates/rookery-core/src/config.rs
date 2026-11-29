@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ pub enum BackendType {
     LlamaServer,
     Vllm,
     Sglang,
+    Command,
 }
 
 impl std::fmt::Display for BackendType {
@@ -23,6 +24,7 @@ impl std::fmt::Display for BackendType {
             BackendType::LlamaServer => write!(f, "llama-server"),
             BackendType::Vllm => write!(f, "vllm"),
             BackendType::Sglang => write!(f, "sglang"),
+            BackendType::Command => write!(f, "command"),
         }
     }
 }
@@ -268,6 +270,42 @@ fn default_sglang_shm_size() -> String {
     "16g".to_string()
 }
 
+/// Any OpenAI-compatible server run as a local process (the
+/// `[profiles.<name>.command]` sub-table).
+///
+/// `argv` runs verbatim: rookery adds no flags, so the port in `argv` (or in
+/// `env`) must match the profile's `port`. The process is supervised exactly
+/// like llama-server: logs, CUDA-error detection, SIGTERM then SIGKILL, and
+/// adoption after a daemon restart.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommandConfig {
+    /// Program and arguments. `argv[0]` must be an absolute path.
+    pub argv: Vec<String>,
+
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<PathBuf>,
+
+    /// Readiness endpoint; any 2xx means ready.
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+
+    /// How long to wait for `health_path` to answer after spawning. Generous by
+    /// default because loading tens of GB of weights takes minutes.
+    #[serde(default = "default_startup_timeout_secs")]
+    pub startup_timeout_secs: u64,
+}
+
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+fn default_startup_timeout_secs() -> u64 {
+    300
+}
+
 // ── Config ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,12 +389,17 @@ pub struct Model {
 /// Backend-specific fields live in exactly one sub-table:
 ///   - `[profiles.<name>.llama_server]` for llama-server
 ///   - `[profiles.<name>.vllm]` for vLLM
+///   - `[profiles.<name>.sglang]` for SGLang
+///   - `[profiles.<name>.command]` for any other local server process
 ///
 /// For backward compatibility, legacy flat fields (ctx_size, threads, etc.)
 /// are still accepted directly on the profile and treated as LlamaServerConfig.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     // ── Common fields ────────────────────────────────────────────────
+    /// Key into `[models.*]`. Optional for command profiles, which bring
+    /// their own weights; set it there only to get the VRAM capacity gate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
 
     #[serde(default = "default_port")]
@@ -371,6 +414,9 @@ pub struct Profile {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sglang: Option<SglangConfig>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandConfig>,
 
     // ── Legacy flat fields (backward compat with old configs) ────────
     // These are only used when no sub-table is present.
@@ -436,6 +482,7 @@ pub struct Profile {
 impl Profile {
     /// Returns which backend this profile uses.
     ///
+    /// - If `command` sub-table is present → `Command`
     /// - If `sglang` sub-table is present → `Sglang`
     /// - If `vllm` sub-table is present → `Vllm`
     /// - If `llama_server` sub-table is present, OR no sub-table (legacy) → `LlamaServer`
@@ -444,7 +491,9 @@ impl Profile {
     /// [`Profile::validate_backends`] to surface it rather than silently
     /// resolving by precedence.
     pub fn backend_type(&self) -> BackendType {
-        if self.sglang.is_some() {
+        if self.command.is_some() {
+            BackendType::Command
+        } else if self.sglang.is_some() {
             BackendType::Sglang
         } else if self.vllm.is_some() {
             BackendType::Vllm
@@ -460,8 +509,10 @@ impl Profile {
     /// throughput number an hour later.
     pub fn validate_backends(&self, name: &str) -> std::result::Result<(), String> {
         let declared: Vec<&str> = [
+            self.llama_server.is_some().then_some("llama_server"),
             self.sglang.is_some().then_some("sglang"),
             self.vllm.is_some().then_some("vllm"),
+            self.command.is_some().then_some("command"),
         ]
         .into_iter()
         .flatten()
@@ -470,8 +521,7 @@ impl Profile {
         if declared.len() > 1 {
             return Err(format!(
                 "profile '{name}' declares multiple backend sub-tables ({}); \
-                 exactly one of [profiles.{name}.sglang] or [profiles.{name}.vllm] \
-                 may be present",
+                 at most one of llama_server, sglang, vllm or command may be present",
                 declared.join(", ")
             ));
         }
@@ -488,7 +538,7 @@ impl Profile {
     /// If an explicit `[llama_server]` sub-table exists, returns it.
     /// Otherwise, constructs one from the legacy flat fields.
     pub fn llama_server_config(&self) -> Option<LlamaServerConfig> {
-        if self.vllm.is_some() || self.sglang.is_some() {
+        if self.vllm.is_some() || self.sglang.is_some() || self.command.is_some() {
             return None;
         }
 
@@ -522,6 +572,13 @@ impl Profile {
     /// Returns the effective VllmConfig for this profile, if it's a vLLM profile.
     pub fn vllm_config(&self) -> Option<&VllmConfig> {
         self.vllm.as_ref()
+    }
+
+    /// The readiness endpoint to poll. Only command profiles can change it.
+    pub fn health_path(&self) -> &str {
+        self.command
+            .as_ref()
+            .map_or("/health", |c| c.health_path.as_str())
     }
 }
 
@@ -724,6 +781,35 @@ impl Config {
         }
 
         for (name, profile) in &self.profiles {
+            profile
+                .validate_backends(name)
+                .map_err(Error::ConfigValidation)?;
+
+            if let Some(cmd) = &profile.command {
+                let Some(first) = cmd.argv.first() else {
+                    return Err(Error::ConfigValidation(format!(
+                        "profile '{name}': command.argv must not be empty"
+                    )));
+                };
+                let path = Path::new(first);
+                if !path.is_absolute() || !path.exists() {
+                    return Err(Error::ConfigValidation(format!(
+                        "profile '{name}': command.argv[0] must be an absolute path to an existing file, got '{first}'"
+                    )));
+                }
+                if !cmd.health_path.starts_with('/') {
+                    return Err(Error::ConfigValidation(format!(
+                        "profile '{name}': command.health_path must start with '/', got '{}'",
+                        cmd.health_path
+                    )));
+                }
+                // A command profile brings its own weights, so a model entry
+                // is optional; when named, it must still exist.
+                if profile.model.is_empty() {
+                    continue;
+                }
+            }
+
             let Some(model) = self.models.get(&profile.model) else {
                 return Err(Error::InvalidModelRef {
                     profile: name.clone(),
@@ -740,13 +826,6 @@ impl Config {
                 return Err(Error::ConfigValidation(format!(
                     "profile '{name}': model '{}' has source = \"hf\" but no `file` — llama-server needs `-hf <repo>:<file>`",
                     profile.model
-                )));
-            }
-
-            // Reject profiles with both sub-tables
-            if profile.llama_server.is_some() && profile.vllm.is_some() {
-                return Err(Error::ConfigValidation(format!(
-                    "profile '{name}' has both llama_server and vllm sub-tables — exactly one backend must be specified"
                 )));
             }
 
@@ -789,27 +868,39 @@ impl Config {
             .get(profile_name)
             .ok_or_else(|| Error::ProfileNotFound(profile_name.into()))?;
 
-        let model = self
-            .models
-            .get(&profile.model)
-            .ok_or_else(|| Error::ModelNotFound(profile.model.clone()))?;
+        // A command profile may have no `[models.*]` entry, so look it up only
+        // for the backends that build their argv from it.
+        let model = || {
+            self.models
+                .get(&profile.model)
+                .ok_or_else(|| Error::ModelNotFound(profile.model.clone()))
+        };
 
         match profile.backend_type() {
-            BackendType::LlamaServer => self.resolve_llama_server_command_line(profile, model),
-            BackendType::Vllm => self.resolve_vllm_command_line(profile, model),
+            BackendType::LlamaServer => self.resolve_llama_server_command_line(profile, model()?),
+            BackendType::Vllm => self.resolve_vllm_command_line(profile, model()?),
             // The SGLang argv is a `docker run` invocation owned by
             // SglangBackend::build_docker_argv, which needs the container
             // plumbing (mounts, env, name) that this signature has no place for.
             // Report the served command rather than fabricating a partial one.
-            BackendType::Sglang => Ok(vec![
-                "docker".to_string(),
-                "run".to_string(),
-                profile
-                    .sglang
-                    .as_ref()
-                    .map(|c| c.docker_image.clone())
-                    .unwrap_or_default(),
-            ]),
+            BackendType::Sglang => {
+                model()?;
+                Ok(vec![
+                    "docker".to_string(),
+                    "run".to_string(),
+                    profile
+                        .sglang
+                        .as_ref()
+                        .map(|c| c.docker_image.clone())
+                        .unwrap_or_default(),
+                ])
+            }
+            // Run verbatim: rookery adds nothing to a command profile's argv.
+            BackendType::Command => Ok(profile
+                .command
+                .as_ref()
+                .map(|c| c.argv.clone())
+                .unwrap_or_default()),
         }
     }
 
@@ -1459,7 +1550,7 @@ docker_image = "vllm/vllm-openai:latest"
         let err = config.validate().unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("both llama_server and vllm"),
+            msg.contains("multiple backend sub-tables"),
             "error should mention both sub-tables: {msg}"
         );
     }
@@ -1515,6 +1606,7 @@ gpu_memory_utilization = 0.9
                     "v".into(),
                     Profile {
                         sglang: None,
+                        command: None,
                         model: "m".into(),
                         port: 8081,
                         llama_server: None,
@@ -2057,6 +2149,7 @@ ctx_size = 262144
                     }),
                     vllm: None,
                     sglang: None,
+                    command: None,
                     ctx_size: default_ctx_size(),
                     threads: default_threads(),
                     threads_batch: default_threads_batch(),
@@ -2121,6 +2214,7 @@ ctx_size = 262144
                 "existing".into(),
                 Profile {
                     sglang: None,
+                    command: None,
                     model: "m".into(),
                     port: 8081,
                     llama_server: None,
@@ -2225,5 +2319,153 @@ aliases = ["dense", "27b"]
             "nonexistent"
         );
         assert_eq!(config.resolve_profile_name(None), "qwen_fast");
+    }
+
+    // ── Command backend ──────────────────────────────────────────────
+
+    fn command_config(command_table: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+default_profile = "native"
+
+[profiles.native]
+port = 8090
+
+[profiles.native.command]
+{command_table}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_command_profile_parses_without_a_model_entry() {
+        let config = command_config(
+            r#"argv = ["/bin/sh", "-c", "exec server"]
+env = { PORT = "8090" }
+workdir = "/tmp""#,
+        );
+        config
+            .validate()
+            .expect("command profile needs no [models.*]");
+
+        let profile = &config.profiles["native"];
+        assert_eq!(profile.backend_type(), BackendType::Command);
+        assert!(profile.llama_server_config().is_none());
+        assert_eq!(profile.health_path(), "/health");
+        let cmd = profile.command.as_ref().unwrap();
+        assert_eq!(cmd.env["PORT"], "8090");
+        assert_eq!(cmd.workdir.as_deref(), Some(Path::new("/tmp")));
+        assert_eq!(cmd.startup_timeout_secs, 300);
+
+        assert_eq!(
+            config.resolve_command_line("native").unwrap(),
+            vec!["/bin/sh", "-c", "exec server"],
+            "argv runs verbatim, with nothing added"
+        );
+    }
+
+    #[test]
+    fn test_command_profile_custom_health_path() {
+        let config = command_config(
+            r#"argv = ["/bin/sh"]
+health_path = "/ready"
+startup_timeout_secs = 900"#,
+        );
+        config.validate().unwrap();
+        assert_eq!(config.profiles["native"].health_path(), "/ready");
+
+        let bad = command_config(
+            r#"argv = ["/bin/sh"]
+health_path = "ready""#,
+        );
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("health_path")
+        );
+    }
+
+    #[test]
+    fn test_command_profile_requires_argv() {
+        assert!(
+            toml::from_str::<Config>(
+                "default_profile = \"n\"\n[profiles.n]\n[profiles.n.command]\nenv = {}\n"
+            )
+            .is_err(),
+            "argv is a required field"
+        );
+        let err = command_config("argv = []").validate().unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn test_command_profile_argv0_must_be_absolute_and_exist() {
+        for argv0 in ["sh", "/nonexistent/rookery-test-server"] {
+            let err = command_config(&format!("argv = [\"{argv0}\", \"serve\"]"))
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("command.argv[0] must be an absolute path to an existing file"),
+                "{argv0}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_command_profile_rejects_a_second_backend_subtable() {
+        let config: Config = toml::from_str(
+            r#"
+default_profile = "native"
+
+[profiles.native]
+port = 8090
+
+[profiles.native.command]
+argv = ["/bin/sh"]
+
+[profiles.native.llama_server]
+ctx_size = 4096
+"#,
+        )
+        .unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("multiple backend sub-tables"), "{err}");
+        assert!(err.contains("llama_server, command"), "{err}");
+    }
+
+    #[test]
+    fn test_command_profile_named_model_must_exist() {
+        let config: Config = toml::from_str(
+            r#"
+default_profile = "native"
+
+[profiles.native]
+model = "missing"
+port = 8090
+
+[profiles.native.command]
+argv = ["/bin/sh"]
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(Error::InvalidModelRef { .. })
+        ));
+    }
+
+    #[test]
+    fn test_non_command_profile_still_requires_model() {
+        let config: Config = toml::from_str(
+            "default_profile = \"p\"\n[profiles.p]\nport = 8081\n[profiles.p.vllm]\ndocker_image = \"x\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(Error::InvalidModelRef { .. })
+        ));
     }
 }

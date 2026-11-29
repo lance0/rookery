@@ -197,6 +197,7 @@ pub fn build_test_app_state(
             "test".into(),
             Profile {
                 sglang: None,
+                command: None,
                 model: "test_model".into(),
                 port: 19876,
                 llama_server: None,

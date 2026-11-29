@@ -24,8 +24,9 @@ The rules enforced:
 | `source = "local"` requires `path` | `source = "local" requires \`path\`` |
 | `source = "hf"` requires `repo` | `source = "hf" requires \`repo\`` |
 | An `hf` model used by a **llama-server** profile also requires `file` | `has source = "hf" but no \`file\` — llama-server needs \`-hf <repo>:<file>\`` |
-| Every profile's `model` must name a defined `[models.*]` entry | invalid model reference |
-| A profile may not declare two backend sub-tables (`llama_server`, `vllm`, `sglang`) | `exactly one backend must be specified` |
+| Every profile's `model` must name a defined `[models.*]` entry (optional on a `command` profile, but checked when set) | invalid model reference |
+| A profile may not declare two backend sub-tables (`llama_server`, `vllm`, `sglang`, `command`) | `declares multiple backend sub-tables` |
+| `command.argv` must be non-empty, `argv[0]` an absolute path to an existing file, and `health_path` must start with `/` | reports the offending value |
 | vLLM `gpu_memory_utilization` must be in `(0.0, 1.0]` | reports the offending value |
 | `default_profile` must name a defined profile | profile not found |
 | `llama_server` binary path must be set and exist — **only if** at least one llama-server profile is defined | path required / binary not found |
@@ -261,6 +262,7 @@ The backend is determined by the profile's sub-table:
 - `[profiles.name.llama_server]` → llama-server (default, can also be flat with no sub-table)
 - `[profiles.name.vllm]` → vLLM via Docker Compose
 - `[profiles.name.sglang]` → SGLang via `docker run`
+- `[profiles.name.command]` → any other OpenAI-compatible server, run as a local process
 
 Declaring two of them is a validation error, not a precedence rule: silently
 starting the wrong engine on the same port is the kind of thing you notice an
@@ -346,6 +348,56 @@ weight load plus CUDA-graph capture is routinely 60–90 s, so a
 llama-server-tuned timeout would declare a healthy server dead. Logs are tailed
 from both stdout and stderr, because SGLang writes its startup and per-batch
 lines to stderr.
+
+## Command Backend
+
+Runs any OpenAI-compatible server as a supervised local process: a native
+binary, or a wrapper script that `exec`s one. It is handled like llama-server
+(log capture, CUDA-error detection on stderr, SIGTERM then SIGKILL after 10 s,
+adoption after a daemon restart), so `rookery swap`, the inference canary, idle
+sleep, logs and status all work across it.
+
+```toml
+[profiles.native]
+port = 8090                 # where the server listens; rookery does not pass it
+# model = "native_weights"  # optional; name a [models.*] entry with
+                            # estimated_vram_mb to get the VRAM capacity gate
+
+[profiles.native.command]
+argv = ["/opt/myserver/bin/serve", "--threads", "8"]
+env = { MODEL_DIR = "/srv/models/my-model", HOST = "127.0.0.1", PORT = "8090" }
+workdir = "/opt/myserver"   # optional; defaults to the daemon's cwd
+health_path = "/health"     # default; any 2xx means ready
+startup_timeout_secs = 300  # default; how long to wait for health_path
+```
+
+| field | default | meaning |
+|---|---|---|
+| `argv` | required | Program and arguments, run verbatim. `argv[0]` must be an absolute path, because the daemon runs under systemd with a minimal `PATH`. |
+| `env` | `{}` | Added to the daemon's environment for this process. |
+| `workdir` | none | Working directory for the process. |
+| `health_path` | `"/health"` | Polled until it returns 2xx after spawn, and used by the canary's busy check. |
+| `startup_timeout_secs` | `300` | Readiness budget. Raise it for weights that take longer to load. |
+
+rookery adds no flags: put the port in `argv` or `env` yourself and keep it
+equal to the profile's `port`. The server must serve `/v1/chat/completions`
+and `/v1/models`. The canary, `rookery bench` and the dashboard chat read the
+model id from `/v1/models`, so no model name needs to be configured.
+
+`start` fails early if the process exits before `health_path` answers, and
+stops it if the timeout runs out. If the server only binds its port after it
+has loaded weights, a 2xx on `health_path` means ready; if it binds first,
+make `health_path` an endpoint that fails until loading finishes.
+
+The canary does not restart a busy server. After llama-server's `/slots` and
+SGLang's `/metrics`, it reads `health_path` and treats a JSON body with
+`running` or `waiting` set to `true` or a number above zero as busy, for
+example `{"status":"ok","running":true,"waiting":2}`. A server that reports
+neither is never considered busy, so a long generation can look like a hang;
+expose those fields if your requests run longer than the canary's 10 s timeout.
+
+Release tracking does not apply: a command profile has no upstream release
+feed, so `rookery releases` reports no release data while one is active.
 
 ## Agents
 

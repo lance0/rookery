@@ -3,7 +3,16 @@ use std::time::Duration;
 /// Poll the llama-server health endpoint with exponential backoff.
 /// Returns Ok(()) when the server is healthy, Err on timeout.
 pub async fn wait_for_health(port: u16, timeout: Duration) -> Result<(), HealthError> {
-    let url = format!("http://127.0.0.1:{port}/health");
+    wait_for_health_at(port, "/health", timeout).await
+}
+
+/// [`wait_for_health`] against a profile's own health path.
+pub async fn wait_for_health_at(
+    port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<(), HealthError> {
+    let url = format!("http://127.0.0.1:{port}{path}");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -20,7 +29,7 @@ pub async fn wait_for_health(port: u16, timeout: Duration) -> Result<(), HealthE
 
         match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                tracing::info!(port, "llama-server health check passed");
+                tracing::info!(port, path, "health check passed");
                 return Ok(());
             }
             Ok(resp) => {
@@ -38,7 +47,12 @@ pub async fn wait_for_health(port: u16, timeout: Duration) -> Result<(), HealthE
 
 /// Single-shot health check — returns true if the server responds 200 within timeout.
 pub async fn check_health(port: u16, timeout: Duration) -> bool {
-    let url = format!("http://127.0.0.1:{port}/health");
+    check_health_at(port, "/health", timeout).await
+}
+
+/// [`check_health`] against a profile's own health path.
+pub async fn check_health_at(port: u16, path: &str, timeout: Duration) -> bool {
+    let url = format!("http://127.0.0.1:{port}{path}");
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(_) => return false,
@@ -49,12 +63,14 @@ pub async fn check_health(port: u16, timeout: Duration) -> bool {
 
 /// Check if the server is busy processing requests.
 ///
-/// Probes llama-server's `/slots` first, then SGLang's Prometheus `/metrics`.
-/// `/slots` is llama.cpp-only — SGLang answers it 404 — and the backend type
-/// is not plumbed down here, so probing answers for both without threading an
-/// enum through every caller.
+/// Probes llama-server's `/slots` first, then SGLang's Prometheus `/metrics`,
+/// then `health_path` for a JSON body carrying `running` / `waiting` counts,
+/// which is how a generic command backend can report it. `/slots` is
+/// llama.cpp-only — SGLang answers it 404 — and the backend type is not
+/// plumbed down here, so probing answers for every backend without threading
+/// an enum through every caller.
 ///
-/// Returns false when neither endpoint gives a usable answer (unreachable,
+/// Returns false when no endpoint gives a usable answer (unreachable,
 /// non-success, unparseable). That fail-open behaviour is load-bearing: the
 /// canary exists to restart a server that has stopped answering, so an
 /// undecidable busy check must not veto the restart.
@@ -63,7 +79,7 @@ pub async fn check_health(port: u16, timeout: Duration) -> bool {
 /// defers the restart for as long as it hangs. That matches the long-standing
 /// llama.cpp behaviour, so it is parity, not a new gap — add a consecutive-skip
 /// cap only if a stuck request is ever actually observed.
-pub async fn check_slots_busy(port: u16, timeout: Duration) -> bool {
+pub async fn check_slots_busy(port: u16, health_path: &str, timeout: Duration) -> bool {
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(c) => c,
         Err(e) => {
@@ -100,16 +116,47 @@ pub async fn check_slots_busy(port: u16, timeout: Duration) -> bool {
         .send()
         .await
     {
-        Ok(r) if r.status().is_success() => r.text().await.is_ok_and(|b| sglang_busy(&b)),
+        Ok(r) if r.status().is_success() => {
+            if r.text().await.is_ok_and(|b| sglang_busy(&b)) {
+                return true;
+            }
+        }
         Ok(r) => {
-            tracing::debug!(port, status = %r.status(), "metrics check returned non-success");
+            tracing::debug!(port, status = %r.status(), "metrics check returned non-success")
+        }
+        Err(e) => tracing::debug!(port, error = %e, "metrics check request failed"),
+    }
+
+    match client
+        .get(format!("http://127.0.0.1:{port}{health_path}"))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .json::<serde_json::Value>()
+            .await
+            .is_ok_and(|b| health_reports_busy(&b)),
+        Ok(r) => {
+            tracing::debug!(port, status = %r.status(), "health busy check returned non-success");
             false
         }
         Err(e) => {
-            tracing::debug!(port, error = %e, "metrics check request failed");
+            tracing::debug!(port, error = %e, "health busy check request failed");
             false
         }
     }
+}
+
+/// True when a health body reports a request running or queued, e.g.
+/// `{"status":"ok","running":true,"waiting":2}`. Either field may be a count
+/// or a bool; `true` or a number above zero means busy. Bodies without them
+/// (llama-server's `{"status":"ok"}`) are not busy.
+fn health_reports_busy(body: &serde_json::Value) -> bool {
+    ["running", "waiting"].iter().any(|k| match body.get(k) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(v) => v.as_f64().is_some_and(|n| n > 0.0),
+        None => false,
+    })
 }
 
 /// True when an SGLang Prometheus scrape shows a request running or queued.
@@ -422,7 +469,7 @@ mod tests {
         });
 
         assert!(
-            check_slots_busy(port, Duration::from_secs(5)).await,
+            check_slots_busy(port, "/health", Duration::from_secs(5)).await,
             "a 404 on /slots must fall back to /metrics, not report the server idle"
         );
 
@@ -436,9 +483,68 @@ mod tests {
         drop(listener);
 
         assert!(
-            !check_slots_busy(port, Duration::from_secs(1)).await,
+            !check_slots_busy(port, "/health", Duration::from_secs(1)).await,
             "an unreachable server must not be reported busy — that would veto the restart"
         );
+    }
+
+    #[test]
+    fn test_health_reports_busy_reads_queue_counts() {
+        use serde_json::json;
+        // Numeric counts.
+        assert!(health_reports_busy(&json!({"running": 1, "waiting": 0})));
+        assert!(health_reports_busy(&json!({"running": 0, "waiting": 2})));
+        assert!(!health_reports_busy(&json!({"running": 0, "waiting": 0})));
+        // Boolean `running` next to a numeric `waiting`, as one real server sends.
+        assert!(health_reports_busy(&json!({
+            "status": "ok", "model": "m", "waiting": 0, "running": true, "max_queue": 4
+        })));
+        assert!(!health_reports_busy(&json!({
+            "status": "ok", "model": "m", "waiting": 0, "running": false, "max_queue": 4
+        })));
+        assert!(health_reports_busy(
+            &json!({"running": false, "waiting": 3})
+        ));
+        assert!(health_reports_busy(&json!({"waiting": true})));
+        assert!(!health_reports_busy(
+            &json!({"running": false, "waiting": false})
+        ));
+        assert!(
+            !health_reports_busy(&json!({"status": "ok", "max_queue": 4})),
+            "max_queue is capacity, not load"
+        );
+        assert!(
+            !health_reports_busy(&json!({"status": "ok"})),
+            "llama-server's plain health body carries no counts and must not read busy"
+        );
+        assert!(
+            !health_reports_busy(&json!({"running": "1"})),
+            "a non-numeric count is undecidable and must fail open"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_slots_busy_falls_back_to_health_path() {
+        // No /slots, no /metrics, queue counts on a custom health path.
+        let app = axum::Router::new().route(
+            "/ready",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"status": "ok", "running": true, "waiting": 0}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert!(check_slots_busy(port, "/ready", Duration::from_secs(5)).await);
+        assert!(
+            !check_slots_busy(port, "/health", Duration::from_secs(5)).await,
+            "a 404 on the health path is undecidable and must fail open"
+        );
+
+        handle.abort();
     }
 
     // ── check_inference tests ─────────────────────────────────────────
