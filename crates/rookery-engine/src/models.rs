@@ -1,4 +1,5 @@
 use crate::hardware::{self, HardwareProfile, PerfEstimate};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
@@ -249,10 +250,11 @@ impl HfClient {
         repo: &str,
         filename: &str,
         dest: &Path,
+        expected_size: Option<u64>,
         progress_tx: Option<&tokio::sync::watch::Sender<DownloadProgress>>,
     ) -> Result<(), String> {
         let url = format!("https://huggingface.co/{}/resolve/main/{}", repo, filename);
-        self.download_url(&url, repo, filename, dest, progress_tx)
+        self.download_url(&url, repo, filename, dest, expected_size, progress_tx)
             .await
     }
 
@@ -262,6 +264,42 @@ impl HfClient {
         repo: &str,
         filename: &str,
         dest: &Path,
+        expected_size: Option<u64>,
+        progress_tx: Option<&tokio::sync::watch::Sender<DownloadProgress>>,
+    ) -> Result<(), String> {
+        // Unique per attempt: two pulls of the same file can never share a temp
+        // file, and the `.part` suffix marks it for the startup sweep.
+        let part_path = part_path_for(dest);
+
+        let result = self
+            .download_to_part(
+                url,
+                repo,
+                filename,
+                dest,
+                &part_path,
+                expected_size,
+                progress_tx,
+            )
+            .await;
+        if let Err(e) = result {
+            // Every failure — request, stream, write, verification or rename —
+            // must leave no partial behind.
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_to_part(
+        &self,
+        url: &str,
+        repo: &str,
+        filename: &str,
+        dest: &Path,
+        part_path: &Path,
+        expected_size: Option<u64>,
         progress_tx: Option<&tokio::sync::watch::Sender<DownloadProgress>>,
     ) -> Result<(), String> {
         let resp = self
@@ -275,7 +313,8 @@ impl HfClient {
             return Err(format!("download returned {}", resp.status()));
         }
 
-        let total = resp.content_length().unwrap_or(0);
+        let content_length = resp.content_length();
+        let total = content_length.or(expected_size).unwrap_or(0);
 
         // Ensure parent directory exists
         if let Some(parent) = dest.parent() {
@@ -283,15 +322,13 @@ impl HfClient {
                 .map_err(|e| format!("failed to create cache dir: {e}"))?;
         }
 
-        let part_path = dest.with_extension("gguf.part");
-        let mut file = tokio::fs::File::create(&part_path)
+        let mut file = tokio::fs::File::create(part_path)
             .await
             .map_err(|e| format!("failed to create temp file: {e}"))?;
 
         let mut downloaded: u64 = 0;
         let mut stream = resp.bytes_stream();
 
-        use futures_util::StreamExt;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("download stream error: {e}"))?;
             file.write_all(&chunk)
@@ -313,12 +350,24 @@ impl HfClient {
         file.flush()
             .await
             .map_err(|e| format!("flush error: {e}"))?;
+        // The rename below is only crash-safe once the bytes are on disk.
+        file.sync_all()
+            .await
+            .map_err(|e| format!("sync error: {e}"))?;
         drop(file);
 
-        // Rename .part to final
-        tokio::fs::rename(&part_path, dest)
+        verify_download_size(expected_size, content_length, downloaded)?;
+
+        // Rename only after verification, then persist the directory entry.
+        tokio::fs::rename(part_path, dest)
             .await
             .map_err(|e| format!("rename error: {e}"))?;
+        if let Some(parent) = dest.parent() {
+            let dir = std::fs::File::open(parent)
+                .map_err(|e| format!("failed to open cache dir for sync: {e}"))?;
+            dir.sync_all()
+                .map_err(|e| format!("cache dir sync error: {e}"))?;
+        }
 
         if let Some(tx) = &progress_tx {
             let _ = tx.send(DownloadProgress {
@@ -332,6 +381,51 @@ impl HfClient {
 
         Ok(())
     }
+}
+
+/// Build a temp path that cannot collide with another attempt at the same
+/// destination. PID separates processes, the counter separates attempts within
+/// one process, and the timestamp covers PID reuse.
+fn part_path_for(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    dest.with_extension(format!(
+        "gguf.{}.{}.{}.part",
+        std::process::id(),
+        nanos,
+        attempt
+    ))
+}
+
+/// Reject a body that does not match the size the listing or the server
+/// advertised. A truncated stream often ends without an error, so the byte
+/// count is the only evidence the file is whole.
+fn verify_download_size(
+    expected_size: Option<u64>,
+    content_length: Option<u64>,
+    downloaded: u64,
+) -> Result<(), String> {
+    if let Some(expected) = expected_size
+        && downloaded != expected
+    {
+        return Err(format!(
+            "size mismatch: listing expected {expected} bytes, got {downloaded}"
+        ));
+    }
+    if let Some(declared) = content_length
+        && downloaded != declared
+    {
+        return Err(format!(
+            "size mismatch: server declared {declared} bytes, got {downloaded}"
+        ));
+    }
+    Ok(())
 }
 
 // --- Pure functions ---
@@ -699,9 +793,33 @@ fn parse_cache_filename(filename: &str) -> Option<(String, String)> {
 }
 
 /// Compute the llama.cpp cache path for a given repo and filename.
-pub fn cache_path(repo: &str, filename: &str) -> PathBuf {
-    let cache_name = format!("{}_{}", repo.replace('/', "_"), filename);
-    llama_cache_dir().join(cache_name)
+///
+/// The filename comes from a remote file listing, so it is untrusted: reject
+/// absolute paths, root/prefix components and `..` traversal, then require the
+/// result to stay under the cache root. Legitimate nested paths (`MTP/...`)
+/// are still accepted.
+pub fn cache_path(repo: &str, filename: &str) -> Result<PathBuf, String> {
+    if filename.is_empty() {
+        return Err("model filename is empty".into());
+    }
+    if filename.starts_with(std::path::MAIN_SEPARATOR) {
+        return Err(format!("unsafe model path: {filename}"));
+    }
+    for component in Path::new(filename).components() {
+        match component {
+            std::path::Component::Normal(_) => {}
+            _ => {
+                return Err(format!("unsafe model path component in {filename:?}"));
+            }
+        }
+    }
+
+    let cache_dir = llama_cache_dir();
+    let joined = cache_dir.join(format!("{}_{}", repo.replace('/', "_"), filename));
+    if !joined.starts_with(&cache_dir) {
+        return Err(format!("model path escapes cache dir: {filename:?}"));
+    }
+    Ok(joined)
 }
 
 fn simple_encode(s: &str) -> String {
@@ -713,12 +831,89 @@ fn simple_encode(s: &str) -> String {
         .replace('#', "%23")
 }
 
-fn llama_cache_dir() -> PathBuf {
+pub fn llama_cache_dir() -> PathBuf {
     if let Some(home) = dirs::home_dir() {
         home.join(".cache").join("llama.cpp")
     } else {
         PathBuf::from("/tmp/llama-cache")
     }
+}
+
+/// Remove leftover `*.part` files from interrupted downloads under the
+/// llama.cpp cache, including one level of subdirectories (nested quants).
+/// A file whose embedded pid belongs to a live process is kept: it may be
+/// another daemon's in-progress download. Returns how many files were removed.
+pub fn sweep_partials() -> usize {
+    sweep_partials_in(&llama_cache_dir())
+}
+
+/// Testable form of [`sweep_partials`]: sweep one specific root.
+pub fn sweep_partials_in(dir: &Path) -> usize {
+    // `file_type()` does not follow symlinks, so neither the recursion nor the
+    // delete can reach outside the cache through a link.
+    fn sweepable(entry: &std::fs::DirEntry) -> bool {
+        let path = entry.path();
+        entry.file_type().is_ok_and(|t| t.is_file())
+            && path.extension() == Some(std::ffi::OsStr::new("part"))
+            && !owner_alive(&path)
+    }
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let Ok(subs) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for sub in subs.flatten() {
+                if sweepable(&sub) && std::fs::remove_file(sub.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        } else if sweepable(&entry) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Whether the pid in a `<name>.gguf.<pid>.<nanos>.<n>.part` temp name (see
+/// [`part_path_for`]) is a live process. Names without a pid are orphans.
+fn owner_alive(part: &Path) -> bool {
+    let pid = part
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit('.').nth(2))
+        .and_then(|p| p.parse::<i32>().ok())
+        .filter(|&p| p > 0);
+    pid.is_some_and(|p| {
+        // EPERM means the process exists but belongs to someone else.
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), None),
+            Ok(()) | Err(nix::errno::Errno::EPERM)
+        )
+    })
+}
+
+/// Free bytes on the filesystem containing `path`, walking up to the nearest
+/// existing ancestor. `None` means the filesystem could not be queried, in
+/// which case callers should not block the download.
+pub fn free_space_bytes(path: &Path) -> Option<u64> {
+    let mut current = Some(path);
+    while let Some(p) = current {
+        if let Ok(stats) = nix::sys::statvfs::statvfs(p) {
+            return Some(
+                stats
+                    .blocks_available()
+                    .saturating_mul(stats.fragment_size()),
+            );
+        }
+        current = p.parent();
+    }
+    None
 }
 
 /// Mark quants as downloaded by cross-referencing with the local cache,
@@ -742,9 +937,16 @@ pub fn mark_downloaded(quants: &mut [QuantInfo], extra_dirs: &[PathBuf]) {
 
 fn mark_downloaded_from(quants: &mut [QuantInfo], cached: &[CachedModel], repo: Option<&str>) {
     for quant in quants.iter_mut() {
-        quant.is_downloaded = cached
+        let matching: Vec<&CachedModel> = cached
             .iter()
-            .any(|c| repo.is_none_or(|r| c.repo == r) && c.quant_label == quant.label);
+            .filter(|c| repo.is_none_or(|r| c.repo == r) && c.quant_label == quant.label)
+            .collect();
+        // A sharded quant is only complete when every shard is present, which
+        // the summed size captures. Do not compare entry counts: the HF hub
+        // scan collapses all shards of a label into one entry, while the
+        // llama.cpp scan yields one entry per shard.
+        let cached_bytes: u64 = matching.iter().map(|c| c.size_bytes).sum();
+        quant.is_downloaded = !matching.is_empty() && cached_bytes >= quant.total_bytes;
     }
 }
 
@@ -893,11 +1095,41 @@ mod tests {
 
     #[test]
     fn test_cache_path() {
-        let path = cache_path("unsloth/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M.gguf");
+        let path = cache_path("unsloth/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M.gguf").unwrap();
         assert!(
             path.to_str()
                 .unwrap()
                 .ends_with("unsloth_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf")
+        );
+    }
+
+    #[test]
+    fn test_cache_path_rejects_traversal() {
+        let repo = "unsloth/Qwen3-8B-GGUF";
+        for filename in [
+            "../escape.gguf",
+            "nested/../../escape.gguf",
+            "/etc/passwd",
+            "..",
+            "",
+        ] {
+            assert!(
+                cache_path(repo, filename).is_err(),
+                "{filename:?} should not resolve inside the cache"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cache_path_accepts_nested_files() {
+        let path = cache_path("unsloth/Qwen3-8B-GGUF", "MTP/mtp-Q8_0.gguf").unwrap();
+        assert!(path.starts_with(llama_cache_dir()));
+        assert!(
+            path.to_str()
+                .unwrap()
+                .ends_with("unsloth_Qwen3-8B-GGUF_MTP/mtp-Q8_0.gguf"),
+            "nested path changed shape: {}",
+            path.display()
         );
     }
 
@@ -1057,11 +1289,15 @@ mod tests {
     }
 
     fn cached(repo: &str, label: &str) -> CachedModel {
+        cached_with_size(repo, label, 0)
+    }
+
+    fn cached_with_size(repo: &str, label: &str, size_bytes: u64) -> CachedModel {
         CachedModel {
             repo: repo.into(),
             quant_label: label.into(),
             path: PathBuf::from("/dev/null"),
-            size_bytes: 0,
+            size_bytes,
         }
     }
 
@@ -1079,6 +1315,178 @@ mod tests {
         mark_downloaded_from(&mut quants, &cache, Some("unsloth/Qwen3.8-27B-GGUF"));
         assert!(quants[0].is_downloaded, "own repo's quant must still match");
         assert!(!quants[1].is_downloaded);
+    }
+
+    #[test]
+    fn test_mark_downloaded_requires_every_shard() {
+        let repo = "unsloth/Sharded-GGUF";
+        let mut quants = vec![QuantInfo {
+            label: "Q8_0".into(),
+            files: vec![
+                QuantFile {
+                    path: "Model-Q8_0-00001-of-00002.gguf".into(),
+                    size: 400,
+                },
+                QuantFile {
+                    path: "Model-Q8_0-00002-of-00002.gguf".into(),
+                    size: 600,
+                },
+            ],
+            total_bytes: 1000,
+            is_downloaded: false,
+            perf_estimate: None,
+        }];
+
+        // One of two shards: not downloaded.
+        mark_downloaded_from(
+            &mut quants,
+            &[cached_with_size(repo, "Q8_0", 400)],
+            Some(repo),
+        );
+        assert!(
+            !quants[0].is_downloaded,
+            "one shard marked a two-shard quant complete"
+        );
+
+        // Both shards with the expected sizes: downloaded.
+        mark_downloaded_from(
+            &mut quants,
+            &[
+                cached_with_size(repo, "Q8_0", 400),
+                cached_with_size(repo, "Q8_0", 600),
+            ],
+            Some(repo),
+        );
+        assert!(
+            quants[0].is_downloaded,
+            "complete shard set was not marked downloaded"
+        );
+
+        // Right file count but short total (a shard truncated on disk).
+        mark_downloaded_from(
+            &mut quants,
+            &[
+                cached_with_size(repo, "Q8_0", 400),
+                cached_with_size(repo, "Q8_0", 599),
+            ],
+            Some(repo),
+        );
+        assert!(
+            !quants[0].is_downloaded,
+            "short shards marked the quant complete"
+        );
+
+        // Same labels and sizes in another repo must not count.
+        mark_downloaded_from(
+            &mut quants,
+            &[
+                cached_with_size("unsloth/Other-GGUF", "Q8_0", 400),
+                cached_with_size("unsloth/Other-GGUF", "Q8_0", 600),
+            ],
+            Some(repo),
+        );
+        assert!(
+            !quants[0].is_downloaded,
+            "another repo's shards marked this quant complete"
+        );
+    }
+
+    #[test]
+    fn test_sweep_partials_removes_only_part_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let nested = root.join("MTP");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // i32::MAX is above any kernel pid_max, so that owner is never alive.
+        let dead = i32::MAX;
+        std::fs::write(root.join(format!("a.gguf.{dead}.456.0.part")), b"x").unwrap();
+        std::fs::write(root.join("keep.gguf"), b"y").unwrap();
+        std::fs::write(nested.join(format!("b.gguf.{dead}.2.3.part")), b"z").unwrap();
+        std::fs::write(nested.join("keep2.gguf"), b"w").unwrap();
+
+        assert_eq!(sweep_partials_in(root), 2);
+        assert!(!root.join(format!("a.gguf.{dead}.456.0.part")).exists());
+        assert!(!nested.join(format!("b.gguf.{dead}.2.3.part")).exists());
+        assert!(root.join("keep.gguf").exists(), "swept a real model file");
+        assert!(
+            nested.join("keep2.gguf").exists(),
+            "swept a real nested model file"
+        );
+    }
+
+    #[test]
+    fn test_sweep_partials_keeps_live_owner_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let live = root.join(format!("a.gguf.{}.1.0.part", std::process::id()));
+        let dead = root.join(format!("b.gguf.{}.1.0.part", i32::MAX));
+        std::fs::write(&live, b"x").unwrap();
+        std::fs::write(&dead, b"y").unwrap();
+
+        // A symlinked directory outside the cache must not be walked.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_part = outside.path().join(format!("c.gguf.{}.1.0.part", i32::MAX));
+        std::fs::write(&outside_part, b"z").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+
+        assert_eq!(sweep_partials_in(root), 1);
+        assert!(live.exists(), "swept a live process's in-progress download");
+        assert!(!dead.exists(), "kept a dead process's partial");
+        assert!(outside_part.exists(), "followed a symlink out of the cache");
+    }
+
+    #[test]
+    fn test_mark_downloaded_accepts_collapsed_hub_shards() {
+        // scan_hf_hub_dir reports a sharded quant as ONE entry with the summed
+        // size; that must still count as complete.
+        let repo = "unsloth/Sharded-GGUF";
+        let shard = |path: &str, size| QuantFile {
+            path: path.into(),
+            size,
+        };
+        let mut quants = vec![QuantInfo {
+            label: "Q8_0".into(),
+            files: vec![
+                shard("Model-Q8_0-00001-of-00002.gguf", 400),
+                shard("Model-Q8_0-00002-of-00002.gguf", 600),
+            ],
+            total_bytes: 1000,
+            is_downloaded: false,
+            perf_estimate: None,
+        }];
+
+        mark_downloaded_from(
+            &mut quants,
+            &[cached_with_size(repo, "Q8_0", 1000)],
+            Some(repo),
+        );
+        assert!(quants[0].is_downloaded, "complete hub quant not marked");
+
+        // Only one shard in the hub snapshot: the collapsed size is short.
+        mark_downloaded_from(
+            &mut quants,
+            &[cached_with_size(repo, "Q8_0", 400)],
+            Some(repo),
+        );
+        assert!(
+            !quants[0].is_downloaded,
+            "partial hub quant marked complete"
+        );
+    }
+
+    #[test]
+    fn test_verify_download_size_rejects_mismatch() {
+        assert!(verify_download_size(Some(10), Some(10), 10).is_ok());
+        assert!(verify_download_size(None, None, 0).is_ok());
+        assert!(
+            verify_download_size(Some(10), None, 9).is_err(),
+            "listing size mismatch accepted"
+        );
+        assert!(
+            verify_download_size(None, Some(10), 11).is_err(),
+            "content-length mismatch accepted"
+        );
     }
 
     /// Build `hub/models--{owner}--{name}/` with the given snapshots.
@@ -1299,6 +1707,54 @@ mod tests {
         (url, body)
     }
 
+    /// Serve one fixed body with a matching Content-Length, then close.
+    async fn spawn_fixed_body_server(body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 4096];
+            let _ = sock.read(&mut scratch).await;
+
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            let _ = sock.flush().await;
+        });
+        url
+    }
+
+    // A body that is complete over the wire but shorter than the listing's
+    // size must never be renamed into place, and must not leave a `.part`.
+    #[tokio::test]
+    async fn test_download_size_mismatch_cleans_up_partial() {
+        let body = vec![7u8; 64];
+        let url = spawn_fixed_body_server(body).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+
+        let err = HfClient::new()
+            .download_url(&url, "repo", "model.gguf", &dest, Some(128), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("size mismatch"), "unexpected error: {err}");
+        assert!(!dest.exists(), "wrong-size body became the final file");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed download left temp files: {leftovers:?}"
+        );
+    }
+
     // LAN-1146: reqwest's `.timeout()` is a total deadline covering the streamed
     // body, so the old shared 30s client aborted every download longer than 30s —
     // i.e. every real GGUF. This drives the production download client against a
@@ -1328,7 +1784,14 @@ mod tests {
 
         let started = std::time::Instant::now();
         HfClient::new()
-            .download_url(&url, "repo", "model.gguf", &dest, Some(&tx))
+            .download_url(
+                &url,
+                "repo",
+                "model.gguf",
+                &dest,
+                Some(body.len() as u64),
+                Some(&tx),
+            )
             .await
             .unwrap_or_else(|e| panic!("download failed after {:?}: {e}", started.elapsed()));
 
