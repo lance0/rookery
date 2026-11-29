@@ -40,11 +40,17 @@ pub fn ProfileSwitcher(
                         });
                         let thinking = if p.reasoning_budget.unwrap_or(0) != 0 { " thinking" } else { "" };
                         let backend_label = p.backend.as_deref().unwrap_or("llama-server");
-                        let meta = if let Some(ctx) = ctx_str {
-                            format!("{}, {ctx}{thinking}, {backend_label}", p.model)
-                        } else {
-                            format!("{}, {backend_label}", p.model)
-                        };
+                        // `model` is optional for command profiles; an empty
+                        // one must not leave a dangling ", command".
+                        let mut parts = Vec::new();
+                        if !p.model.is_empty() {
+                            parts.push(p.model.clone());
+                        }
+                        if let Some(ctx) = ctx_str {
+                            parts.push(format!("{ctx}{thinking}"));
+                        }
+                        parts.push(backend_label.to_string());
+                        let meta = parts.join(", ");
                         let default_marker = if p.default { " *" } else { "" };
 
                         let click_name = name.clone();

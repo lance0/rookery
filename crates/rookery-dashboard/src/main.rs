@@ -715,7 +715,7 @@ fn App() -> impl IntoView {
                                     <ProfileSwitcher profiles=profiles status=status set_profiles=set_profiles set_agents=set_agents set_toasts=set_toasts />
                                 </div>
                                 <div class="section">
-                                    <SettingsPanel status=status set_toasts=set_toasts />
+                                    <SettingsPanel status=status profiles=profiles set_toasts=set_toasts />
                                 </div>
                             </div>
 

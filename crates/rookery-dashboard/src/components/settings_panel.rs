@@ -1,5 +1,5 @@
 use crate::components::toast::{Toast, ToastKind, show_toast};
-use crate::{ServerStatus, api};
+use crate::{ProfileInfo, ServerStatus, api};
 use leptos::prelude::*;
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +66,7 @@ async fn fetch_settings(profile: &str) -> Result<ProfileSettings, String> {
 #[component]
 pub fn SettingsPanel(
     status: ReadSignal<ServerStatus>,
+    profiles: ReadSignal<Vec<ProfileInfo>>,
     set_toasts: WriteSignal<Vec<Toast>>,
 ) -> impl IntoView {
     let (settings, set_settings) = signal(ProfileSettings::default());
@@ -213,6 +214,26 @@ pub fn SettingsPanel(
                 let profile_name = loaded_profile.get();
                 if profile_name.is_empty() {
                     return view! { <div class="empty">"no profile selected"</div> }.into_any();
+                }
+                // These fields exist only on llama-server profiles. Every other
+                // backend's settings live in config.toml, and the PUT would 409.
+                let backend = profiles.with(|ps| {
+                    ps.iter()
+                        .find(|p| p.name == profile_name)
+                        .and_then(|p| p.backend.clone())
+                });
+                if let Some(backend) = backend.filter(|b| b != "llama-server") {
+                    return view! {
+                        <div>
+                            <div class="settings-header">
+                                <span class="stat-label">"Profile: "</span>
+                                <span class="stat-value">{profile_name}</span>
+                            </div>
+                            <div class="settings-note">
+                                {format!("{backend} profiles are configured in config.toml; changes apply after `rookery reload`")}
+                            </div>
+                        </div>
+                    }.into_any();
                 }
                 let s = settings.get();
                 view! {

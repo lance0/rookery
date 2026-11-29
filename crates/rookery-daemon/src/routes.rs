@@ -913,7 +913,10 @@ pub async fn put_profile(
     // llama_server_config() already knows how to build one from them.
     let mut ls = profile.llama_server_config().ok_or((
         StatusCode::CONFLICT,
-        format!("profile '{name}' is a vLLM profile; these fields are llama-server only"),
+        format!(
+            "profile '{name}' is a {} profile; these fields are llama-server only",
+            profile.backend_type()
+        ),
     ))?;
 
     if let Some(v) = update.temp {
@@ -6021,6 +6024,37 @@ mod tests {
                 ls.top_p
             );
             assert_eq!(ls.top_k, 40, "top_k should be 40");
+        }
+
+        // --- 24b. PUT on a non-llama-server profile → 409 naming its backend ---
+        #[tokio::test]
+        async fn test_route_put_profile_names_actual_backend_on_conflict() {
+            let (_dir, state) = build_test_app_state(None);
+            {
+                let mut config = state.config.write().await;
+                let mut cmd = config.profiles["test"].clone();
+                cmd.command = Some(
+                    serde_json::from_value(serde_json::json!({"argv": ["/bin/true"]})).unwrap(),
+                );
+                config.profiles.insert("cmd".into(), cmd);
+            }
+            let app = test_router_full(state);
+
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/api/config/profile/cmd")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"temp":0.5}"#))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let msg = String::from_utf8_lossy(&body);
+            assert!(
+                msg.contains("is a command profile"),
+                "409 should name the profile's real backend, got: {msg}"
+            );
         }
 
         // --- 25. PUT /api/config/profile/:nonexistent → 404 ---
