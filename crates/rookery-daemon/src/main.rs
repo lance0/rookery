@@ -71,18 +71,25 @@ async fn shutdown_requested(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Stop the backend without risking an unbounded wait on its mutex.
-async fn stop_backend_bounded(backend: &Mutex<Box<dyn InferenceBackend>>) {
+///
+/// Returns true only if `stop()` ran and succeeded.
+async fn stop_backend_bounded(backend: &Mutex<Box<dyn InferenceBackend>>) -> bool {
     match tokio::time::timeout(SHUTDOWN_BACKEND_LOCK_WAIT, backend.lock()).await {
-        Ok(guard) => {
-            if let Err(e) = guard.stop().await {
+        Ok(guard) => match guard.stop().await {
+            Ok(()) => true,
+            Err(e) => {
                 tracing::warn!(error = %e, "failed to stop backend during shutdown");
+                false
             }
+        },
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = SHUTDOWN_BACKEND_LOCK_WAIT.as_secs(),
+                "backend mutex still held at shutdown — skipping backend stop; \
+                 an orphaned backend process is possible"
+            );
+            false
         }
-        Err(_) => tracing::warn!(
-            timeout_secs = SHUTDOWN_BACKEND_LOCK_WAIT.as_secs(),
-            "backend mutex still held at shutdown — skipping backend stop; \
-             an orphaned backend process is possible"
-        ),
     }
 }
 
@@ -95,6 +102,7 @@ async fn shutdown_cleanup(state: &AppState) {
     // spawning children while the teardown below runs.
     state.agent_manager.begin_shutdown();
 
+    let mut backend_stopped = false;
     let teardown = async {
         // Serialize with any in-flight start/stop/swap. Aborting axum does NOT
         // cancel already-spawned per-connection handlers, so a swap can still be
@@ -104,7 +112,7 @@ async fn shutdown_cleanup(state: &AppState) {
         tracing::info!("shutting down — stopping agents and server");
         state.agent_manager.stop_all().await;
         state.agent_manager.set_dependency_bounce_suppressed(false);
-        stop_backend_bounded(&state.backend).await;
+        backend_stopped = stop_backend_bounded(&state.backend).await;
     };
 
     if tokio::time::timeout(SHUTDOWN_CLEANUP_BUDGET, teardown)
@@ -118,9 +126,14 @@ async fn shutdown_cleanup(state: &AppState) {
         );
     }
 
-    // Persist the terminal state even if the teardown overran: leaving
-    // `Starting`/`Running` on disk makes the next boot adopt (or reap) a process
-    // that is already gone.
+    // Persist `Stopped` only when the backend stop actually succeeded. If it was
+    // skipped, cut off by the budget, or failed, the server may still be running:
+    // a false `Stopped` makes the next boot ignore it (a container is then never
+    // reaped), while a stale `Running` is checked by boot reconcile and the canary.
+    if !backend_stopped {
+        tracing::warn!("backend stop did not complete — leaving persisted server state as is");
+        return;
+    }
     if tokio::time::timeout(
         SHUTDOWN_STATE_PERSIST_WAIT,
         state.set_server_state(ServerState::Stopped),
@@ -631,9 +644,12 @@ async fn main() {
         let outcome = {
             let start = state.start_profile(&auto_start_profile, true);
             tokio::pin!(start);
+            // Biased so an already-signalled shutdown wins before the start
+            // future is polled even once.
             tokio::select! {
-                result = &mut start => Some(result),
+                biased;
                 _ = shutdown_requested(&mut shutdown_rx) => None,
+                result = &mut start => Some(result),
             }
         };
         match outcome {
@@ -1275,6 +1291,41 @@ mod tests {
         .expect("cleanup must not block on the backend mutex");
 
         drop(held);
+    }
+
+    /// A skipped backend stop must not persist `Stopped`: the next boot would then
+    /// ignore a server that may still be running.
+    #[tokio::test(start_paused = true)]
+    async fn test_shutdown_cleanup_keeps_state_when_backend_stop_skipped() {
+        let info = BackendInfo {
+            pid: Some(99999),
+            container_id: None,
+            port: 19876,
+            profile: "test".into(),
+            started_at: chrono::Utc::now(),
+            backend_type: BackendType::LlamaServer,
+            command_line: vec!["mock-server".into()],
+            exe_path: None,
+        };
+        let (_dir, state) = crate::test_utils::build_test_app_state(Some(Box::new(
+            crate::test_utils::MockBackend::running_with(info),
+        )));
+        crate::test_utils::sync_state_from_backend(&state).await;
+
+        let held = state.backend.lock().await;
+        shutdown_cleanup(&state).await;
+        assert!(
+            state.state_persistence.load().unwrap().is_running(),
+            "Stopped persisted although the backend stop was skipped"
+        );
+        drop(held);
+
+        // With the mutex free the stop runs, and only then is Stopped persisted.
+        shutdown_cleanup(&state).await;
+        assert!(matches!(
+            state.state_persistence.load().unwrap(),
+            ServerState::Stopped
+        ));
     }
 
     #[tokio::test]

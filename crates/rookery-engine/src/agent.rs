@@ -376,6 +376,13 @@ impl AgentManager {
     pub async fn start(&self, name: &str, config: &AgentConfig) -> Result<AgentInfo, AgentError> {
         let mut agents = self.agents.lock().await;
 
+        // Checked under the map lock: `stop_all` snapshots the names under the
+        // same lock after setting the flag, so a child spawned here is either
+        // refused or in that snapshot — never missed by shutdown.
+        if self.is_shutting_down() {
+            return Err(AgentError::ShuttingDown(name.to_string()));
+        }
+
         // Check if already running
         if let Some(agent) = agents.get_mut(name) {
             if agent_is_alive(agent) {
@@ -576,12 +583,17 @@ impl AgentManager {
         // stop waited out the previous agent's SIGTERM grace period in series.
         // `agent_is_alive` falls back to /proc for a missing child, and the PID
         // is unchanged, so read paths still see the process while it drains.
-        let (child, pid, stop_timeout, backup_root) = {
+        let (child, pid, stop_timeout, backup_root, already_stopping) = {
             let mut agents = self.agents.lock().await;
 
             let agent = agents
                 .get_mut(name)
                 .ok_or_else(|| AgentError::NotFound(name.to_string()))?;
+
+            // An earlier stop already took the child (or is draining an adopted
+            // PID). Signalling by PID from here could land after that stop has
+            // reaped the process and its PID has been reused.
+            let already_stopping = agent.intentional_stop && agent.child.is_none();
 
             // Mark as intentional so watchdog doesn't restart it
             agent.intentional_stop = true;
@@ -600,12 +612,31 @@ impl AgentManager {
                 "stopping agent"
             );
 
-            // `None` means an adopted agent, or a stop already in flight for the
-            // same name; both take the kill-by-PID path.
-            (agent.child.take(), pid, stop_timeout, backup_root)
+            // `None` means an adopted agent, or a stop already in flight.
+            (
+                agent.child.take(),
+                pid,
+                stop_timeout,
+                backup_root,
+                already_stopping,
+            )
         };
 
-        if let Some(mut child) = child {
+        // Wait for the in-flight stop to drop the entry instead of signalling.
+        // If it never does (its future was cancelled), fall through to the
+        // by-PID path so the process is still stopped.
+        let in_flight_finished = already_stopping
+            && tokio::time::timeout(stop_timeout + std::time::Duration::from_secs(5), async {
+                while self.agents.lock().await.get(name).map(|a| a.info.pid) == Some(pid) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .is_ok();
+
+        if in_flight_finished {
+            tracing::info!(agent = name, pid, "agent stopped by a concurrent stop");
+        } else if let Some(mut child) = child {
             // Owned child — SIGTERM then wait
             if let Some(cpid) = child.id() {
                 let _ = nix::sys::signal::kill(
@@ -1323,6 +1354,9 @@ pub enum AgentError {
 
     #[error("failed to spawn agent '{name}': {error}")]
     SpawnFailed { name: String, error: String },
+
+    #[error("not starting agent '{0}': daemon is shutting down")]
+    ShuttingDown(String),
 }
 
 #[cfg(test)]
@@ -2186,6 +2220,60 @@ name = "test-agent"
         }
         assert!(!manager.is_running("a").await);
         assert!(!manager.is_running("b").await);
+    }
+
+    #[tokio::test]
+    async fn test_start_refused_after_shutdown_begins() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let (_adir, manager) = test_manager(log_buffer);
+        manager.begin_shutdown();
+        let result = manager.start("a", &config_for("sleep")).await;
+        assert!(matches!(result, Err(AgentError::ShuttingDown(_))));
+        assert!(!manager.is_running("a").await);
+    }
+
+    /// A second stop while the first is still draining must not signal by PID:
+    /// the first stop may reap the child and the PID be reused before it acts.
+    #[tokio::test]
+    async fn test_concurrent_stop_does_not_resignal() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let (_adir, manager) = test_manager(log_buffer);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Records every SIGTERM and ignores it, so the first stop waits out its
+        // grace period and the second one overlaps it.
+        let mut config = config_for("sh");
+        config.args = vec![
+            "-c".into(),
+            format!(
+                "trap 'echo x >> {d}/sig' TERM; touch {d}/ready; while :; do sleep 0.05; done",
+                d = dir.path().display()
+            ),
+        ];
+        config.stop_timeout_secs = 1;
+        manager.start("a", &config).await.unwrap();
+        let ready = dir.path().join("ready");
+        assert!(
+            poll_until(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(20),
+                || ready.exists(),
+            )
+            .await,
+            "agent never installed its SIGTERM trap"
+        );
+
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            manager.stop("a").await
+        };
+        let (first, second) = tokio::join!(manager.stop("a"), second);
+        first.unwrap();
+        second.unwrap();
+
+        let sigs = std::fs::read_to_string(dir.path().join("sig")).unwrap_or_default();
+        assert_eq!(sigs.lines().count(), 1, "the second stop re-sent SIGTERM");
+        assert!(!manager.is_running("a").await);
     }
 
     #[tokio::test]
