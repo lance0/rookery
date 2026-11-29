@@ -277,7 +277,8 @@ async fn main() {
     };
 
     // Remove temp files left by interrupted pulls before any download can
-    // start (after the bind, so a second daemon that cannot bind exits first), so a stale .part cannot be mistaken for progress.
+    // start, so a stale .part cannot be mistaken for progress. This runs after
+    // the bind, so a second daemon that cannot bind exits before sweeping.
     let swept = rookery_engine::models::sweep_partials();
     if swept > 0 {
         tracing::info!(removed = swept, "swept leftover model download partials");
