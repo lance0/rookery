@@ -841,15 +841,21 @@ pub fn llama_cache_dir() -> PathBuf {
 
 /// Remove leftover `*.part` files from interrupted downloads under the
 /// llama.cpp cache, including one level of subdirectories (nested quants).
-/// Returns how many files were removed.
+/// A file whose embedded pid belongs to a live process is kept: it may be
+/// another daemon's in-progress download. Returns how many files were removed.
 pub fn sweep_partials() -> usize {
     sweep_partials_in(&llama_cache_dir())
 }
 
 /// Testable form of [`sweep_partials`]: sweep one specific root.
 pub fn sweep_partials_in(dir: &Path) -> usize {
-    fn is_part(path: &Path) -> bool {
-        path.is_file() && path.extension() == Some(std::ffi::OsStr::new("part"))
+    // `file_type()` does not follow symlinks, so neither the recursion nor the
+    // delete can reach outside the cache through a link.
+    fn sweepable(entry: &std::fs::DirEntry) -> bool {
+        let path = entry.path();
+        entry.file_type().is_ok_and(|t| t.is_file())
+            && path.extension() == Some(std::ffi::OsStr::new("part"))
+            && !owner_alive(&path)
     }
 
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -858,22 +864,38 @@ pub fn sweep_partials_in(dir: &Path) -> usize {
 
     let mut removed = 0;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let Ok(subs) = std::fs::read_dir(&path) else {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let Ok(subs) = std::fs::read_dir(entry.path()) else {
                 continue;
             };
             for sub in subs.flatten() {
-                let sub_path = sub.path();
-                if is_part(&sub_path) && std::fs::remove_file(&sub_path).is_ok() {
+                if sweepable(&sub) && std::fs::remove_file(sub.path()).is_ok() {
                     removed += 1;
                 }
             }
-        } else if is_part(&path) && std::fs::remove_file(&path).is_ok() {
+        } else if sweepable(&entry) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+/// Whether the pid in a `<name>.gguf.<pid>.<nanos>.<n>.part` temp name (see
+/// [`part_path_for`]) is a live process. Names without a pid are orphans.
+fn owner_alive(part: &Path) -> bool {
+    let pid = part
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit('.').nth(2))
+        .and_then(|p| p.parse::<i32>().ok())
+        .filter(|&p| p > 0);
+    pid.is_some_and(|p| {
+        // EPERM means the process exists but belongs to someone else.
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), None),
+            Ok(()) | Err(nix::errno::Errno::EPERM)
+        )
+    })
 }
 
 /// Free bytes on the filesystem containing `path`, walking up to the nearest
@@ -883,7 +905,11 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
     let mut current = Some(path);
     while let Some(p) = current {
         if let Ok(stats) = nix::sys::statvfs::statvfs(p) {
-            return Some(stats.blocks_available() * stats.fragment_size());
+            return Some(
+                stats
+                    .blocks_available()
+                    .saturating_mul(stats.fragment_size()),
+            );
         }
         current = p.parent();
     }
@@ -915,13 +941,12 @@ fn mark_downloaded_from(quants: &mut [QuantInfo], cached: &[CachedModel], repo: 
             .iter()
             .filter(|c| repo.is_none_or(|r| c.repo == r) && c.quant_label == quant.label)
             .collect();
-        // A sharded quant is only complete when every shard is present. Counting
-        // files alone would accept one shard of a 3-shard model when the label
-        // matches, and summing alone would accept a stale/short cache.
+        // A sharded quant is only complete when every shard is present, which
+        // the summed size captures. Do not compare entry counts: the HF hub
+        // scan collapses all shards of a label into one entry, while the
+        // llama.cpp scan yields one entry per shard.
         let cached_bytes: u64 = matching.iter().map(|c| c.size_bytes).sum();
-        quant.is_downloaded = !matching.is_empty()
-            && matching.len() >= quant.files.len()
-            && cached_bytes >= quant.total_bytes;
+        quant.is_downloaded = !matching.is_empty() && cached_bytes >= quant.total_bytes;
     }
 }
 
@@ -1373,18 +1398,80 @@ mod tests {
         let nested = root.join("MTP");
         std::fs::create_dir_all(&nested).unwrap();
 
-        std::fs::write(root.join("a.gguf.123.456.0.part"), b"x").unwrap();
+        // i32::MAX is above any kernel pid_max, so that owner is never alive.
+        let dead = i32::MAX;
+        std::fs::write(root.join(format!("a.gguf.{dead}.456.0.part")), b"x").unwrap();
         std::fs::write(root.join("keep.gguf"), b"y").unwrap();
-        std::fs::write(nested.join("b.gguf.1.2.3.part"), b"z").unwrap();
+        std::fs::write(nested.join(format!("b.gguf.{dead}.2.3.part")), b"z").unwrap();
         std::fs::write(nested.join("keep2.gguf"), b"w").unwrap();
 
         assert_eq!(sweep_partials_in(root), 2);
-        assert!(!root.join("a.gguf.123.456.0.part").exists());
-        assert!(!nested.join("b.gguf.1.2.3.part").exists());
+        assert!(!root.join(format!("a.gguf.{dead}.456.0.part")).exists());
+        assert!(!nested.join(format!("b.gguf.{dead}.2.3.part")).exists());
         assert!(root.join("keep.gguf").exists(), "swept a real model file");
         assert!(
             nested.join("keep2.gguf").exists(),
             "swept a real nested model file"
+        );
+    }
+
+    #[test]
+    fn test_sweep_partials_keeps_live_owner_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let live = root.join(format!("a.gguf.{}.1.0.part", std::process::id()));
+        let dead = root.join(format!("b.gguf.{}.1.0.part", i32::MAX));
+        std::fs::write(&live, b"x").unwrap();
+        std::fs::write(&dead, b"y").unwrap();
+
+        // A symlinked directory outside the cache must not be walked.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_part = outside.path().join(format!("c.gguf.{}.1.0.part", i32::MAX));
+        std::fs::write(&outside_part, b"z").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+
+        assert_eq!(sweep_partials_in(root), 1);
+        assert!(live.exists(), "swept a live process's in-progress download");
+        assert!(!dead.exists(), "kept a dead process's partial");
+        assert!(outside_part.exists(), "followed a symlink out of the cache");
+    }
+
+    #[test]
+    fn test_mark_downloaded_accepts_collapsed_hub_shards() {
+        // scan_hf_hub_dir reports a sharded quant as ONE entry with the summed
+        // size; that must still count as complete.
+        let repo = "unsloth/Sharded-GGUF";
+        let shard = |path: &str, size| QuantFile {
+            path: path.into(),
+            size,
+        };
+        let mut quants = vec![QuantInfo {
+            label: "Q8_0".into(),
+            files: vec![
+                shard("Model-Q8_0-00001-of-00002.gguf", 400),
+                shard("Model-Q8_0-00002-of-00002.gguf", 600),
+            ],
+            total_bytes: 1000,
+            is_downloaded: false,
+            perf_estimate: None,
+        }];
+
+        mark_downloaded_from(
+            &mut quants,
+            &[cached_with_size(repo, "Q8_0", 1000)],
+            Some(repo),
+        );
+        assert!(quants[0].is_downloaded, "complete hub quant not marked");
+
+        // Only one shard in the hub snapshot: the collapsed size is short.
+        mark_downloaded_from(
+            &mut quants,
+            &[cached_with_size(repo, "Q8_0", 400)],
+            Some(repo),
+        );
+        assert!(
+            !quants[0].is_downloaded,
+            "partial hub quant marked complete"
         );
     }
 

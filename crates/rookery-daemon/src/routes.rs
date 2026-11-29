@@ -2178,30 +2178,6 @@ pub async fn post_models_pull(
             )
         })?;
 
-    // Refuse up front rather than filling the disk halfway through a pull.
-    let cache_dir = rookery_engine::models::llama_cache_dir();
-    match rookery_engine::models::free_space_bytes(&cache_dir) {
-        Some(free) if free < quant.total_bytes => {
-            tracing::warn!(
-                free_bytes = free,
-                needed_bytes = quant.total_bytes,
-                "insufficient disk space for model pull"
-            );
-            return Err(pull_error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "insufficient disk space: need {} bytes, {} available",
-                    quant.total_bytes, free
-                ),
-            ));
-        }
-        Some(_) => {}
-        None => tracing::warn!(
-            dir = %cache_dir.display(),
-            "could not query free disk space; starting pull without precheck"
-        ),
-    }
-
     // Resolve every destination before claiming or spawning: a traversal
     // filename rejects the whole pull with a 400 instead of being written.
     let mut candidates = Vec::with_capacity(quant.files.len());
@@ -2240,15 +2216,40 @@ pub async fn post_models_pull(
         })));
     }
 
+    // Taken before the space check so an early return releases the claims.
+    let claims = DownloadClaims {
+        state: state.clone(),
+        paths: claimed,
+    };
+
+    // Refuse up front rather than filling the disk halfway through a pull.
+    // Only the files about to be fetched count: cached shards need no room.
+    let needed: u64 = download_files.iter().map(|(_, _, size)| size).sum();
+    let cache_dir = rookery_engine::models::llama_cache_dir();
+    match rookery_engine::models::free_space_bytes(&cache_dir) {
+        Some(free) if free < needed => {
+            tracing::warn!(
+                free_bytes = free,
+                needed_bytes = needed,
+                "insufficient disk space for model pull"
+            );
+            return Err(pull_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!("insufficient disk space: need {needed} bytes, {free} available"),
+            ));
+        }
+        Some(_) => {}
+        None => tracing::warn!(
+            dir = %cache_dir.display(),
+            "could not query free disk space; starting pull without precheck"
+        ),
+    }
+
     let repo_clone = repo.clone();
     let label_clone = quant_label.clone();
     let state_tx = state.state_tx.clone();
     let files_for_response: Vec<String> =
         download_files.iter().map(|(f, _, _)| f.clone()).collect();
-    let claims = DownloadClaims {
-        state: state.clone(),
-        paths: claimed,
-    };
 
     // Spawn background download
     tokio::spawn(async move {
@@ -2275,7 +2276,9 @@ pub async fn post_models_pull(
                     &repo_clone,
                     filename,
                     dest,
-                    Some(*expected_size),
+                    // A listing entry without a size deserializes as 0;
+                    // that means unknown, not an empty file.
+                    (*expected_size > 0).then_some(*expected_size),
                     Some(&progress_tx),
                 )
                 .await
