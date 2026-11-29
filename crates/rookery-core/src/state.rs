@@ -25,6 +25,9 @@ pub enum ServerState {
         command_line: Vec<String>,
         #[serde(default)]
         exe_path: Option<PathBuf>,
+        /// `/proc/<pid>/stat` start time, identifying the process across PID reuse.
+        #[serde(default)]
+        start_ticks: Option<u64>,
         #[serde(default)]
         backend_type: BackendType,
         #[serde(default)]
@@ -131,10 +134,11 @@ impl StatePersistence {
             ServerState::Running {
                 pid,
                 exe_path,
+                start_ticks,
                 backend_type: BackendType::LlamaServer,
                 ..
             } => {
-                if is_process_alive(*pid, exe_path.as_deref()) {
+                if is_process_alive(*pid, exe_path.as_deref(), *start_ticks) {
                     state
                 } else {
                     tracing::warn!(pid, "previous process no longer running, resetting state");
@@ -226,7 +230,7 @@ impl AgentPersistence {
         let dead: Vec<String> = state
             .agents
             .iter()
-            .filter(|(_name, entry)| !is_process_alive(entry.pid, None))
+            .filter(|(_name, entry)| !is_process_alive(entry.pid, None, None))
             .map(|(name, _)| name.clone())
             .collect();
 
@@ -239,10 +243,17 @@ impl AgentPersistence {
     }
 }
 
-fn is_process_alive(pid: u32, expected_exe: Option<&Path>) -> bool {
+fn is_process_alive(pid: u32, expected_exe: Option<&Path>, expected_ticks: Option<u64>) -> bool {
     let proc_path = PathBuf::from(format!("/proc/{pid}"));
     if !proc_path.exists() {
         return false;
+    }
+
+    // Start ticks are the identity when recorded: a match proves it is the same
+    // process (the exe link may legitimately differ, e.g. after an exec wrapper),
+    // and a mismatch means a recycled PID even if the executable is identical.
+    if let Some(expected) = expected_ticks {
+        return process_start_ticks(pid) == Some(expected);
     }
 
     if let Some(expected) = expected_exe {
@@ -257,6 +268,20 @@ fn is_process_alive(pid: u32, expected_exe: Option<&Path>) -> bool {
     true
 }
 
+/// Read `/proc/{pid}/stat` field 22 (process start time in clock ticks).
+///
+/// Parsing starts after the last `)` because the comm field can contain spaces
+/// and parentheses. The token after it is field 3 (state); start time is field
+/// 22, i.e. index 19 of the suffix.
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let pos = content.rfind(')')?;
+    content[pos + 1..]
+        .split_whitespace()
+        .nth(19)
+        .and_then(|token| token.parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +289,7 @@ mod tests {
     #[test]
     fn test_state_serialize_roundtrip() {
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: 12345,
             port: 8081,
@@ -284,6 +310,7 @@ mod tests {
     fn test_reconcile_dead_process() {
         let persistence = StatePersistence::new();
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: 999999999, // almost certainly not running
             port: 8081,
@@ -301,6 +328,7 @@ mod tests {
     #[test]
     fn test_running_state_has_backend_type_and_container_id() {
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "vllm_prod".into(),
             pid: 0,
             port: 8081,
@@ -367,6 +395,7 @@ mod tests {
                 container_id,
                 command_line,
                 exe_path,
+                start_ticks,
                 ..
             } => {
                 assert_eq!(profile, "fast");
@@ -375,6 +404,7 @@ mod tests {
                 // New fields default correctly
                 assert_eq!(backend_type, BackendType::LlamaServer);
                 assert_eq!(container_id, None);
+                assert_eq!(start_ticks, None);
                 // Old fields preserved
                 assert_eq!(command_line.len(), 3);
                 assert_eq!(exe_path, Some(PathBuf::from("/usr/bin/llama-server")));
@@ -392,6 +422,7 @@ mod tests {
 
         // Save a Running state with Vllm type and container_id
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "vllm_prod".into(),
             pid: 0,
             port: 8081,
@@ -432,6 +463,7 @@ mod tests {
             path: dir.path().join("state.json"),
         };
         let running = |exe: PathBuf| ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: std::process::id(),
             port: 8081,
@@ -453,6 +485,63 @@ mod tests {
         ));
     }
 
+    // LAN-3515: a recycled PID can point at an identical executable. The
+    // recorded start time is the identity check that catches it.
+    #[test]
+    fn test_reconcile_mismatched_start_ticks_returns_stopped() {
+        let persistence = StatePersistence::new();
+        let own_ticks = process_start_ticks(std::process::id()).expect("own start ticks");
+        let own_exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let running_with = |ticks: u64| ServerState::Running {
+            start_ticks: Some(ticks),
+            profile: "fast".into(),
+            pid: std::process::id(),
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec![],
+            exe_path: Some(own_exe.clone()),
+            backend_type: BackendType::LlamaServer,
+            container_id: None,
+        };
+
+        assert!(
+            matches!(
+                persistence.reconcile(running_with(own_ticks + 1)),
+                ServerState::Stopped
+            ),
+            "a PID whose start time changed must not reconcile as running"
+        );
+        assert!(
+            matches!(
+                persistence.reconcile(running_with(own_ticks)),
+                ServerState::Running { .. }
+            ),
+            "matching start ticks must stay Running"
+        );
+    }
+
+    // Matching start ticks prove identity, so a stale exe path (e.g. recorded
+    // before an exec wrapper replaced itself) must not mark the process dead.
+    #[test]
+    fn test_reconcile_matching_ticks_ignores_exe_mismatch() {
+        let persistence = StatePersistence::new();
+        let state = ServerState::Running {
+            start_ticks: Some(process_start_ticks(std::process::id()).expect("own start ticks")),
+            profile: "fast".into(),
+            pid: std::process::id(),
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec![],
+            exe_path: Some(PathBuf::from("/nonexistent/wrapper")),
+            backend_type: BackendType::LlamaServer,
+            container_id: None,
+        };
+        assert!(matches!(
+            persistence.reconcile(state),
+            ServerState::Running { .. }
+        ));
+    }
+
     // Roundtrip with LlamaServer defaults
     #[test]
     fn test_state_persistence_roundtrip_llama_server_defaults() {
@@ -461,6 +550,7 @@ mod tests {
         let persistence = StatePersistence { path };
 
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "fast".into(),
             pid: 12345,
             port: 8081,
@@ -501,6 +591,7 @@ mod tests {
 
         let since = Utc::now();
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "vllm_test".into(),
             pid: 0,
             port: 8081,
@@ -544,6 +635,7 @@ mod tests {
     fn test_reconcile_vllm_with_container_id_preserves_running_state() {
         let persistence = StatePersistence::new();
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "vllm_prod".into(),
             pid: 999_999_999, // non-existent PID
             port: 8081,
@@ -571,6 +663,7 @@ mod tests {
     fn test_reconcile_vllm_missing_container_id_returns_stopped() {
         let persistence = StatePersistence::new();
         let state = ServerState::Running {
+            start_ticks: None,
             profile: "vllm_prod".into(),
             pid: 0,
             port: 8081,
@@ -612,6 +705,7 @@ mod tests {
 
         // Running → Some(profile)
         let running = ServerState::Running {
+            start_ticks: None,
             profile: "prod".into(),
             pid: 123,
             port: 8081,
@@ -674,6 +768,7 @@ mod tests {
 
         assert!(
             ServerState::Running {
+                start_ticks: None,
                 profile: "x".into(),
                 pid: 1,
                 port: 8081,

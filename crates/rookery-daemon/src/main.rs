@@ -216,6 +216,7 @@ async fn main() {
             ref since,
             ref command_line,
             ref exe_path,
+            start_ticks,
             ref backend_type,
             ref container_id,
             ..
@@ -280,10 +281,18 @@ async fn main() {
                                     backend_type: *backend_type,
                                     command_line: command_line.clone(),
                                     exe_path: exe_path.clone(),
+                                    start_ticks,
                                 };
 
                                 match correct_backend.adopt(adopt_info).await {
                                     Ok(()) => {
+                                        // Persist the adopted identity: adopt() may
+                                        // have captured start ticks (and a live exe
+                                        // link) that an older state file lacked.
+                                        let adopted = correct_backend.to_server_state().await;
+                                        if adopted.is_running() {
+                                            final_state = adopted;
+                                        }
                                         *backend.lock().await = correct_backend;
                                     }
                                     Err(e) => {

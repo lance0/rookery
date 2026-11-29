@@ -49,6 +49,10 @@ pub struct BackendInfo {
     /// Path to the executable (for llama-server process reconciliation).
     #[serde(default)]
     pub exe_path: Option<PathBuf>,
+
+    /// `/proc/<pid>/stat` start time, identifying the process across PID reuse.
+    #[serde(default)]
+    pub start_ticks: Option<u64>,
 }
 
 /// Identifies which backend instance emitted a CUDA error.
@@ -140,6 +144,7 @@ fn process_info_to_backend_info(info: &ProcessInfo) -> BackendInfo {
         backend_type: BackendType::LlamaServer,
         command_line: info.command_line.clone(),
         exe_path: Some(info.exe_path.clone()),
+        start_ticks: info.start_ticks,
     }
 }
 
@@ -157,6 +162,7 @@ fn backend_info_to_process_info(info: &BackendInfo) -> Result<ProcessInfo> {
         started_at: info.started_at,
         command_line: info.command_line.clone(),
         exe_path: info.exe_path.clone().unwrap_or_default(),
+        start_ticks: info.start_ticks,
     })
 }
 
@@ -479,6 +485,7 @@ impl InferenceBackend for VllmBackend {
             .unwrap_or_else(|_| vec![]);
 
         let backend_info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some(cid.clone()),
             port: prof.port,
@@ -609,6 +616,7 @@ impl InferenceBackend for VllmBackend {
 
         match (container_running, info) {
             (true, Some(info)) => ServerState::Running {
+                start_ticks: None,
                 profile: info.profile,
                 pid: 0, // No PID for container-based backends
                 port: info.port,
@@ -1060,6 +1068,7 @@ impl InferenceBackend for SglangBackend {
         tracing::info!(container_id = %cid, "SGLang container started");
 
         let backend_info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some(cid.clone()),
             port: prof.port,
@@ -1190,6 +1199,7 @@ impl InferenceBackend for SglangBackend {
 
         match (container_running, info) {
             (true, Some(info)) => ServerState::Running {
+                start_ticks: None,
                 profile: info.profile,
                 pid: 0, // container-based backend, no host PID
                 port: info.port,
@@ -1270,6 +1280,7 @@ mod tests {
     #[test]
     fn test_backend_info_serde_roundtrip() {
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(12345),
             container_id: None,
             port: 8081,
@@ -1299,6 +1310,7 @@ mod tests {
     #[test]
     fn test_backend_info_vllm_serde() {
         let info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("abc123def456".into()),
             port: 8081,
@@ -1440,6 +1452,7 @@ mod tests {
 
         // Adopt info for the current process (which is alive)
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(std::process::id()),
             container_id: None,
             port: 8081,
@@ -1472,6 +1485,7 @@ mod tests {
 
         // Adopt our own PID (definitely alive)
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(std::process::id()),
             container_id: None,
             port: 8081,
@@ -1497,6 +1511,7 @@ mod tests {
 
         // Adopt a non-existent PID
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(999_999_999),
             container_id: None,
             port: 8081,
@@ -1658,6 +1673,7 @@ mod tests {
     #[test]
     fn test_process_info_to_backend_info_conversion() {
         let pinfo = ProcessInfo {
+            start_ticks: None,
             pid: 42,
             port: 8081,
             profile: "fast".into(),
@@ -1679,6 +1695,7 @@ mod tests {
     #[test]
     fn test_backend_info_to_process_info_conversion() {
         let binfo = BackendInfo {
+            start_ticks: None,
             pid: Some(42),
             container_id: None,
             port: 8081,
@@ -1700,6 +1717,7 @@ mod tests {
     #[test]
     fn test_backend_info_to_process_info_missing_pid_returns_err() {
         let binfo = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: None,
             port: 8081,
@@ -1740,6 +1758,7 @@ mod tests {
         let backend = LlamaServerBackend::new(log_buffer);
 
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(pid),
             container_id: None,
             port: 8081,
@@ -1798,6 +1817,7 @@ mod tests {
 
         let started_at = Utc::now();
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(pid),
             container_id: None,
             port: 9090,
@@ -2214,6 +2234,7 @@ mod tests {
         // Simulate having a running container by setting internal state
         *backend.container_id.lock().await = Some("test_container_123".into());
         *backend.info.lock().await = Some(BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("test_container_123".into()),
             port: 8081,
@@ -2260,6 +2281,7 @@ mod tests {
         // Simulate having a running container
         *backend.container_id.lock().await = Some("test_container_err".into());
         *backend.info.lock().await = Some(BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("test_container_err".into()),
             port: 8081,
@@ -2300,6 +2322,7 @@ mod tests {
         let started_at = Utc::now();
         *backend.container_id.lock().await = Some("abc123".into());
         *backend.info.lock().await = Some(BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("abc123".into()),
             port: 8081,
@@ -2324,6 +2347,7 @@ mod tests {
         let backend = VllmBackend::new(PathBuf::from("/tmp/test-compose.yml"), log_buffer);
 
         let info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: None, // Missing container_id
             port: 8081,
@@ -2352,6 +2376,7 @@ mod tests {
         let backend = VllmBackend::new(PathBuf::from("/tmp/test-compose.yml"), log_buffer);
 
         let info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("container_abc_123".into()),
             port: 8081,
@@ -2565,6 +2590,7 @@ mod tests {
         // Simulate having a running container + log task
         *backend.container_id.lock().await = Some("test_container".into());
         *backend.info.lock().await = Some(BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some("test_container".into()),
             port: 8081,
@@ -3302,6 +3328,7 @@ mod tests {
 
         // Adopt a live PID to simulate a running backend
         let info = BackendInfo {
+            start_ticks: None,
             pid: Some(std::process::id()),
             container_id: None,
             port: 8081,
@@ -3943,6 +3970,7 @@ mod tests {
 
         // Phase 3: Adopt the running container by its BackendInfo
         let adopt_info = BackendInfo {
+            start_ticks: None,
             pid: None,
             container_id: Some(container_id.clone()),
             port: start_info.port,

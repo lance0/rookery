@@ -424,6 +424,7 @@ mod tests {
             *self.profile.lock().await = profile.to_string();
             self.running.store(true, Ordering::SeqCst);
             Ok(BackendInfo {
+                start_ticks: None,
                 pid: Some(99999),
                 container_id: None,
                 port: new_port,
@@ -450,6 +451,7 @@ mod tests {
                 let port = *self.port.lock().await;
                 let profile = self.profile.lock().await.clone();
                 Some(BackendInfo {
+                    start_ticks: None,
                     pid: Some(99999),
                     container_id: None,
                     port,
@@ -473,6 +475,7 @@ mod tests {
                 let port = *self.port.lock().await;
                 let profile = self.profile.lock().await.clone();
                 ServerState::Running {
+                    start_ticks: None,
                     profile,
                     pid: 99999,
                     port,
