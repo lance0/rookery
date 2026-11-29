@@ -450,7 +450,7 @@ pub async fn post_swap(
         // LAN-1120: refuse to spawn a backend once shutdown has begun.
         // `begin_shutdown()` runs before `server_handle.abort()`, so the flag is
         // already visible here; shutdown then gives up on `op_lock` after 20s
-        // (TimeoutStopSec=45 vs a ~135s worst-case swap), so without this check
+        // (TimeoutStopSec=90 vs a ~135s worst-case swap), so without this check
         // the swap goes on to spawn an llama-server *after* the daemon has
         // exited — ~30 GB of VRAM held by an unsupervised orphan. Same check the
         // idle watcher in main.rs makes after taking `op_lock`.

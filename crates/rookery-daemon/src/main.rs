@@ -23,15 +23,114 @@ use tokio::sync::{Mutex, RwLock, broadcast, watch};
 
 /// How long shutdown waits for `op_lock` before tearing down anyway.
 ///
-/// Must stay well inside `TimeoutStopSec=45` (rookery.service.in). A worst-case
+/// Must stay well inside `TimeoutStopSec=90` (rookery.service.in). A worst-case
 /// swap holds `op_lock` for 5s drain + 10s stop + start + a 120s health wait, so
 /// waiting it out would earn a SIGKILL — which skips `stop_all()` and the backend
 /// stop entirely, orphaning *more* than the race it was meant to fix.
 ///
-/// ponytail: 20s covers a swap's drain (5s) + old-backend stop (10s) with margin
-/// and leaves ~25s of the 45s budget for `stop_all()` + `backend.stop()`. Raise
-/// only alongside `TimeoutStopSec`.
+/// The 90s service budget is: this wait (20s) + one concurrent agent stop (the
+/// per-agent grace period, 30s by default) + the backend mutex wait (20s) +
+/// backend stop (~12s) with margin. Raise only alongside `TimeoutStopSec`.
 const SHUTDOWN_OP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long shutdown waits for the backend mutex before skipping the stop.
+///
+/// `backend.stop()` used to be reached through an unbounded `lock().await`, so a
+/// start, swap, or canary that held the mutex could keep systemd waiting until
+/// `TimeoutStopSec` and then SIGKILL the daemon — orphaning the very process the
+/// stop was meant to reap.
+const SHUTDOWN_BACKEND_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Total wall-clock budget for teardown, kept under `TimeoutStopSec=90`.
+///
+/// A backstop, not the expected path: the individual waits above sum to ~82s in
+/// the worst default configuration, and the systemd kill at 90s skips the final
+/// `Stopped` persist if we overrun. A larger per-agent `stop_timeout_secs` can
+/// legitimately trip this — that is what it is for.
+const SHUTDOWN_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(85);
+
+/// How long the final `Stopped` state write may take after the cleanup budget.
+const SHUTDOWN_STATE_PERSIST_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Resolve once a shutdown signal has been observed on the watch channel.
+///
+/// The signal handler is registered at the top of `main` and flips this channel,
+/// so startup work can race it with `select!` and the final wait observes the
+/// same signal without installing a second handler.
+async fn shutdown_requested(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // The sender lives for the whole process; treat a dropped channel as
+            // a shutdown request rather than waiting forever.
+            return;
+        }
+    }
+}
+
+/// Stop the backend without risking an unbounded wait on its mutex.
+async fn stop_backend_bounded(backend: &Mutex<Box<dyn InferenceBackend>>) {
+    match tokio::time::timeout(SHUTDOWN_BACKEND_LOCK_WAIT, backend.lock()).await {
+        Ok(guard) => {
+            if let Err(e) = guard.stop().await {
+                tracing::warn!(error = %e, "failed to stop backend during shutdown");
+            }
+        }
+        Err(_) => tracing::warn!(
+            timeout_secs = SHUTDOWN_BACKEND_LOCK_WAIT.as_secs(),
+            "backend mutex still held at shutdown — skipping backend stop; \
+             an orphaned backend process is possible"
+        ),
+    }
+}
+
+/// Tear down everything startup may have spawned, inside a bounded budget.
+///
+/// Shared by the normal signal path and by a shutdown that arrives during
+/// auto-start (where the backend may be mid-spawn and agents may not all be up).
+async fn shutdown_cleanup(state: &AppState) {
+    // Set the flag first so in-flight start/swap handlers and the watchdog stop
+    // spawning children while the teardown below runs.
+    state.agent_manager.begin_shutdown();
+
+    let teardown = async {
+        // Serialize with any in-flight start/stop/swap. Aborting axum does NOT
+        // cancel already-spawned per-connection handlers, so a swap can still be
+        // running here.
+        let _op_guard = acquire_shutdown_op_lock(&state.op_lock).await;
+
+        tracing::info!("shutting down — stopping agents and server");
+        state.agent_manager.stop_all().await;
+        state.agent_manager.set_dependency_bounce_suppressed(false);
+        stop_backend_bounded(&state.backend).await;
+    };
+
+    if tokio::time::timeout(SHUTDOWN_CLEANUP_BUDGET, teardown)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            budget_secs = SHUTDOWN_CLEANUP_BUDGET.as_secs(),
+            "shutdown cleanup exceeded its budget — exiting anyway to stay inside \
+             TimeoutStopSec; a child process may need reaping on next start"
+        );
+    }
+
+    // Persist the terminal state even if the teardown overran: leaving
+    // `Starting`/`Running` on disk makes the next boot adopt (or reap) a process
+    // that is already gone.
+    if tokio::time::timeout(
+        SHUTDOWN_STATE_PERSIST_WAIT,
+        state.set_server_state(ServerState::Stopped),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("timed out persisting Stopped state at shutdown");
+    }
+}
 
 /// Acquire `op_lock` for shutdown so we don't stop the backend out from under an
 /// in-flight start/stop/swap.
@@ -116,6 +215,17 @@ async fn main() {
         .with_timer(LocalTimer)
         .init();
 
+    // Register the signal handlers before any startup work. Without this a
+    // SIGTERM that landed during auto-start hit the default disposition and
+    // killed the daemon outright, leaving a just-spawned backend and agents
+    // unmanaged. The channel makes the signal visible to the startup steps
+    // below and to the final shutdown wait.
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
     let config = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -135,6 +245,23 @@ async fn main() {
     }
 
     let listen = config.listen;
+
+    // Bind before spawning anything. A port collision is an ops/config error that
+    // must exit before the GPU monitor, backend, agents, or orphan reaper have
+    // started any child: binding first makes that structurally impossible rather
+    // than something the error path has to unwind. The socket stays bound (and
+    // its backlog queues connections) until `axum::serve` takes it at the end.
+    let listener = match tokio::net::TcpListener::bind(listen).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!(
+                %listen,
+                error = %e,
+                "failed to bind listen address — exiting before starting any child process"
+            );
+            std::process::exit(1);
+        }
+    };
 
     // Init GPU monitor (non-fatal if NVML unavailable)
     let gpu_monitor = match GpuMonitor::new() {
@@ -487,16 +614,43 @@ async fn main() {
         release_cache: RwLock::new(rookery_engine::releases::ReleaseCache::default()),
     });
 
-    // Auto-start default profile if configured and no server is running
+    // Auto-start default profile if configured and no server is running.
+    //
+    // Racing this against the shutdown channel matters: start_profile can sit in
+    // backend.start() (holding the backend mutex) or the 120s health wait, and a
+    // SIGTERM that arrived meanwhile used to kill the daemon outright — leaving
+    // whatever had just been spawned unmanaged. Dropping the future on a signal
+    // releases the backend mutex, and the cleanup below stops what was started.
     if should_auto_start
         && !initial_server_state.is_running()
         && !initial_server_state.is_sleeping()
     {
         tracing::info!(profile = %auto_start_profile, "auto-starting default profile");
-        match state.start_profile(&auto_start_profile, true).await {
-            Ok(_) => tracing::info!(profile = %auto_start_profile, "default profile auto-started"),
-            Err(e) => {
+        // `None` means the shutdown signal won the race. The start future is
+        // dropped at the end of this block, before any cleanup runs.
+        let outcome = {
+            let start = state.start_profile(&auto_start_profile, true);
+            tokio::pin!(start);
+            tokio::select! {
+                result = &mut start => Some(result),
+                _ = shutdown_requested(&mut shutdown_rx) => None,
+            }
+        };
+        match outcome {
+            Some(Ok(_)) => {
+                tracing::info!(profile = %auto_start_profile, "default profile auto-started")
+            }
+            Some(Err(e)) => {
                 tracing::warn!(profile = %auto_start_profile, error = %e, "failed to auto-start default profile")
+            }
+            None => {
+                tracing::info!(
+                    profile = %auto_start_profile,
+                    "shutdown requested during auto-start — abandoning start and cleaning up"
+                );
+                shutdown_cleanup(&state).await;
+                tracing::info!("rookeryd shut down");
+                return;
             }
         }
     }
@@ -504,9 +658,31 @@ async fn main() {
     // Auto-start agents configured with auto_start = true
     // This happens AFTER profile auto-start so agents that depend_on_port can connect.
     {
-        let config = state.config.read().await;
-        for (name, agent_config) in &config.agents {
-            if agent_config.auto_start && !state.agent_manager.is_running(name).await {
+        // Snapshot the list so the config read lock is not held across agent
+        // starts or shutdown cleanup.
+        let auto_start_agents: Vec<(String, rookery_core::config::AgentConfig)> = {
+            let config = state.config.read().await;
+            config
+                .agents
+                .iter()
+                .filter(|(_, c)| c.auto_start)
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                .collect()
+        };
+        for (name, agent_config) in &auto_start_agents {
+            // Check between agents: a stop request during a long sequence must
+            // not first start every remaining agent.
+            let shutdown_now = *shutdown_rx.borrow();
+            if shutdown_now {
+                tracing::info!(
+                    agent = %name,
+                    "shutdown requested during agent auto-start — cleaning up"
+                );
+                shutdown_cleanup(&state).await;
+                tracing::info!("rookeryd shut down");
+                return;
+            }
+            if !state.agent_manager.is_running(name).await {
                 tracing::info!(agent = %name, "auto-starting agent");
                 match state.agent_manager.start(name, agent_config).await {
                     Ok(info) => tracing::info!(agent = %name, pid = info.pid, "agent auto-started"),
@@ -929,36 +1105,22 @@ async fn main() {
     tracing::info!(%listen, "rookeryd starting");
     tracing::info!(%listen, "dashboard at http://{listen}/");
 
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .expect("failed to bind");
-
     tracing::info!(%listen, "rookeryd listening");
 
     // Run axum in a spawned task so we can abort it on shutdown
     let server_handle = tokio::spawn(axum::serve(listener, app).into_future());
 
-    // Wait for shutdown signal
-    shutdown_signal().await;
+    // Wait for the signal handler registered at the top of main. Installing it
+    // there means a SIGTERM that arrives during startup is already buffered here
+    // instead of killing the daemon with the default disposition.
+    shutdown_requested(&mut shutdown_rx).await;
 
-    // Set shutdown flag so watchdog stops restarting agents
+    // Set shutdown flag before aborting so in-flight handlers stop spawning
+    // backends; then abort the server (don't wait for SSE streams to drain).
     shutdown_state.agent_manager.begin_shutdown();
-
-    // Abort the axum server (don't wait for SSE streams to drain)
     server_handle.abort();
 
-    // Serialize with any in-flight start/stop/swap. Aborting axum does NOT cancel
-    // already-spawned per-connection handlers, so a swap can still be running here.
-    let _op_guard = acquire_shutdown_op_lock(&shutdown_state.op_lock).await;
-
-    // Clean up child processes
-    tracing::info!("shutting down — stopping agents and server");
-    shutdown_state.agent_manager.stop_all().await;
-    shutdown_state
-        .agent_manager
-        .set_dependency_bounce_suppressed(false);
-    let _ = shutdown_state.backend.lock().await.stop().await;
-    shutdown_state.set_server_state(ServerState::Stopped).await;
+    shutdown_cleanup(&shutdown_state).await;
     tracing::info!("rookeryd shut down");
 }
 
@@ -1072,10 +1234,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_shutdown_op_lock_wait_is_bounded() {
-        // A swap holds op_lock for up to ~135s; systemd SIGKILLs us at 45s.
+        // A swap holds op_lock for up to ~135s; systemd SIGKILLs us at 90s
+        // (rookery.service.in), and cleanup itself has a budget below that.
         assert!(
-            SHUTDOWN_OP_LOCK_WAIT < std::time::Duration::from_secs(45),
-            "wait must stay inside rookery.service.in TimeoutStopSec=45"
+            SHUTDOWN_OP_LOCK_WAIT < SHUTDOWN_CLEANUP_BUDGET,
+            "the op_lock wait must leave room for the rest of teardown"
+        );
+        assert!(
+            SHUTDOWN_CLEANUP_BUDGET < std::time::Duration::from_secs(90),
+            "total cleanup must stay inside rookery.service.in TimeoutStopSec=90"
         );
 
         let op_lock = Mutex::new(());
@@ -1089,5 +1256,35 @@ mod tests {
         assert!(start.elapsed() >= SHUTDOWN_OP_LOCK_WAIT);
 
         drop(held);
+    }
+
+    /// A start/swap/canary holding the backend mutex must not make final cleanup
+    /// wait forever; `stop_backend_bounded` gives up on the lock.
+    #[tokio::test(start_paused = true)]
+    async fn test_stop_backend_bounded_gives_up_on_held_mutex() {
+        let backend: Mutex<Box<dyn InferenceBackend>> =
+            Mutex::new(Box::new(MockBackend { running: false }));
+        let held = backend.lock().await;
+
+        // start_paused auto-advances once the only pending work is the timeout.
+        tokio::time::timeout(
+            SHUTDOWN_BACKEND_LOCK_WAIT + std::time::Duration::from_secs(5),
+            stop_backend_bounded(&backend),
+        )
+        .await
+        .expect("cleanup must not block on the backend mutex");
+
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_requested_already_signalled_returns_immediately() {
+        let (_tx, mut rx) = watch::channel(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            shutdown_requested(&mut rx),
+        )
+        .await
+        .expect("an already-sent signal must be observed without waiting");
     }
 }

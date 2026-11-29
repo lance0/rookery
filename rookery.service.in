@@ -13,7 +13,12 @@ ExecStart=@BINDIR@/rookeryd
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
-TimeoutStopSec=45
+# 90s, not 45: shutdown waits up to 20s for the op_lock (SHUTDOWN_OP_LOCK_WAIT),
+# then stops every agent concurrently (one per-agent SIGTERM grace period, 30s
+# by default), then takes the backend mutex (20s) and stops it (~10s graceful +
+# SIGKILL fallback). Cleanup also has its own 85s budget so we exit before
+# systemd's SIGKILL, which would orphan whatever was mid-stop.
+TimeoutStopSec=90
 OOMScoreAdjust=-900
 Environment=RUST_LOG=rookery=info
 Environment=HF_HOME=@HF_HOME@
