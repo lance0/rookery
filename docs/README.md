@@ -2,7 +2,7 @@
 
 ## Getting Started
 - [Quick Start](quickstart.md) — install, configure, and run
-- [Configuration](configuration.md) — config.toml reference (llama-server + vLLM)
+- [Configuration](configuration.md) — config.toml reference (llama-server, SGLang, vLLM and command)
 
 ## Guides
 - [Agent Management](agents.md) — managing agents, watchdog, health checks, error patterns

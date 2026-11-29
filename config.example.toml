@@ -1,6 +1,6 @@
 # The daemon validates this file at boot and exits 1 if it is invalid — a bad
 # config refuses to start rather than starting degraded. Check it first with
-# `rookery config-validate`. Rules: every model needs source = "hf" or "local",
+# `rookery config`. Rules: every model needs source = "hf" or "local",
 # "local" needs `path`, "hf" needs `repo`, and an "hf" model on a llama-server
 # profile also needs `file`. See docs/configuration.md.
 
@@ -16,7 +16,8 @@ idle_timeout = 1800  # seconds; 0 disables auto-sleep
 # Extra directories to scan for GGUF models (in addition to HF cache)
 # model_dirs = ["/mnt/models", "/home/user/gguf-collection"]
 
-# Upstream release monitoring (checks ggml-org/llama.cpp releases only)
+# Upstream release monitoring (checks the running backend's upstream: llama.cpp,
+# SGLang or vLLM releases; command profiles have none)
 release_check_interval = 1800  # seconds; 0 disables
 # github_token = "ghp_..."    # optional, for higher GitHub API rate limits
 
@@ -234,3 +235,15 @@ data_dir = "/path/to/agent/data"
 # workdir = "/opt/myserver"                    # optional
 # health_path = "/health"                      # default
 # startup_timeout_secs = 300                   # default; raise for slow loads
+#
+# Worked example: ingine, a CUDA OpenAI-compatible server for one RTX 5090.
+# Its default port is 8003, so PORT must match the profile (also set PORT in
+# ~/.config/ingine/env). See docs/configuration.md#worked-example-ingine.
+#
+# [profiles.inkling]
+# port = 8081
+#
+# [profiles.inkling.command]
+# argv = ["/opt/ingine/scripts/ingine", "serve"]
+# env = { HOST = "127.0.0.1", PORT = "8081" }
+# workdir = "/opt/ingine"

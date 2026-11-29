@@ -29,7 +29,7 @@ Held keys do not repeat.
 
 ## Features
 
-- **Backend badge** — shows "llama.cpp" or "vLLM" on the status card
+- **Backend badge** — shows "llama.cpp", "vLLM" or "SGLang" on the status card, and the raw backend name (`command`) for a command profile
 - **Sleep / Wake controls** — status card exposes manual sleep and wake without leaving the dashboard
 - **Sleeping state** — status card shows `sleeping` with the remembered profile and no stale PID/port
 - **Agent panel** — green/gray dot, version, uptime, restart count (yellow), error count (red)

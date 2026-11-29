@@ -152,7 +152,7 @@ Responses:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/releases` | GET | Cached release status for llama.cpp: latest version, current version, update availability |
+| `/api/releases` | GET | Cached release status for the running backend's upstream (llama.cpp, SGLang or vLLM): latest version, current version, update availability |
 
 Returns cached data from periodic GitHub polling (interval configurable via `release_check_interval`). Includes `update_available` and `ahead_of_release` flags, current binary version, latest release tag/URL, and `checked_at` timestamp.
 

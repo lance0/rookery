@@ -35,15 +35,15 @@ Stopped ──→ Starting ──→ Running
    └────────────────────────┘
 ```
 
-State is persisted to `~/.local/state/rookery/state.json`. On daemon restart, it reconciles: checks if the previously-running PID is still alive and matches the expected executable. Transient states (Starting, Stopping) reset to Stopped.
+State is persisted to `~/.local/state/rookery/state.json`. On daemon restart, it reconciles: checks if the previously-running PID is still alive and matches the expected executable. Transient states (Starting, Stopping, Swapping) reset to Stopped.
 
 ## Orphan Process Adoption
 
 When the daemon restarts while a llama-server is still running:
 
-1. **Reconciliation** — load persisted state, verify the PID is alive via `/proc/<pid>/exe`
+1. **Reconciliation** — load persisted state, verify the PID is alive via `/proc/<pid>/exe` and its start time (field 22 of `/proc/<pid>/stat`)
 2. **Adoption** — if the process is alive and matches, call `ProcessManager::adopt()` to register the PID. No child handle exists (it was spawned by the previous daemon instance), so `stop()` falls back to kill-by-PID (SIGTERM, wait up to 10s, then SIGKILL).
-3. **Orphan cleanup** — separately, NVML enumerates all GPU compute processes. Any `llama-server` or `llama_server` process not matching the tracked PID is considered an orphan and killed (SIGTERM, wait 2s, SIGKILL if still alive).
+3. **Orphan cleanup** — separately, NVML enumerates all GPU compute processes. Any `llama-server` or `llama_server` process that is neither the tracked PID nor one of its descendants is considered an orphan and killed (SIGTERM, wait 2s, SIGKILL if still alive). The descendant check keeps a `command_prefix` wrapper's own llama-server child from being reaped.
 
 This means the daemon survives restarts without losing control of its server process, and stale processes from crashed daemons are cleaned up automatically.
 
@@ -51,7 +51,7 @@ This means the daemon survives restarts without losing control of its server pro
 
 Before starting a model, the daemon checks available VRAM:
 
-1. Read the profile's model reference to get `estimated_vram_mb`
+1. Read the profile's model reference to get `estimated_vram_mb` (skipped for a command profile that names no model)
 2. Query NVML for current free VRAM on GPU 0
 3. If free VRAM < estimated requirement, reject the start with a clear error showing needed vs. available VRAM
 
@@ -75,7 +75,7 @@ ProcessManager spawns llama-server as a child process with stdout/stderr capture
 2. Wait 10 seconds
 3. SIGKILL (forced)
 
-Process identity is tracked beyond just PID — we record the executable path and verify via `/proc/<pid>/exe` on reconciliation. This prevents the "PID reused by unrelated process" footgun.
+Process identity is tracked beyond just PID — we record the executable path and the process start time, and verify both via `/proc/<pid>/exe` and `/proc/<pid>/stat` on reconciliation and before any signal is sent. The executable path is read from `/proc` after spawn, so a `command_prefix` wrapper that `exec`s llama-server records the server binary. This prevents the "PID reused by unrelated process" footgun.
 
 For adopted processes (after daemon restart), there's no child handle, so stop falls back to kill-by-PID with the same SIGTERM/wait/SIGKILL sequence, polling `/proc/<pid>` for exit.
 

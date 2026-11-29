@@ -231,10 +231,12 @@ left them byte-for-byte intact, and the copy still contained every row, because
 the reader reads *through* the WAL.
 
 **Layout and retention.** Copies land in `<data_dir>/db-backups/<UTC timestamp>/`,
-one directory per generation, each file suffixed `.bak` (a nested
-`cron/executions.db` is flattened to `cron_executions.db.bak` so it cannot
-collide with a root-level file of the same name). **Three generations** are kept;
-older ones are pruned on every run. The `.bak` suffix and the extra directory
+one directory per generation, each file suffixed `.bak`. A nested database keeps
+its relative path, so `cron/executions.db` becomes `cron/executions.db.bak` and
+cannot collide with a root-level `executions.db`. **Three generations** are kept.
+Older ones are pruned only after a run that copies at least one database; a
+generation with no verified copy does not count toward the three and is left
+alone, so repeated failures cannot erode the real recovery points. The `.bak` suffix and the extra directory
 level are not cosmetic — the integrity sweep walks only one level deep and
 filters on `*.db`, so backups are excluded twice over, and neither a deeper walk
 nor a change to the extension filter can silently rope them in and multiply the

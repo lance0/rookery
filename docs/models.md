@@ -78,6 +78,7 @@ Most commands support `--json` for scripting.
 - **Multi-cache scanner**: finds models in HF hub cache, llama.cpp cache, and custom directories
 - **Per-repo download detection**: a cached quant only marks that quant "downloaded" for the repo it was pulled from — the same quant label cached for a different repo (e.g. two Unsloth repos both shipping a `UD-Q6_K_XL`) no longer produces a false positive
 - **Resilient downloads**: model pulls use a stall timeout (no bytes for 30s aborts) rather than a fixed total deadline, so a large multi-GB GGUF isn't cut off partway through
+- **Atomic, verified pulls**: each file is written to a unique `.part` temp, fsynced, checked against the listed and `Content-Length` sizes, and only then renamed into place. A failed pull removes its temp file, two pulls of the same file are single-flighted, and a sharded quant counts as downloaded only when every shard is present
 - **Dashboard**: Models tab has search, quant browser, and one-click download
 
 ## API
