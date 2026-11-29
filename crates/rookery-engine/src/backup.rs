@@ -260,7 +260,7 @@ fn generation_name() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%S%3fZ").to_string()
 }
 
-/// Flatten a database path into one filename inside the generation directory.
+/// Relative path of a database's backup inside the generation directory.
 ///
 /// `discover_databases` returns paths one level down as well as in the root, so
 /// `cron/executions.db` and a root `executions.db` would otherwise write to the
@@ -273,12 +273,39 @@ fn backup_file_name(root: &Path, db: &Path) -> String {
     )
 }
 
-/// Delete all but the newest `keep` generation directories under `dir`.
+/// Whether a generation directory holds a copy that completed verification.
+///
+/// [`backup_one`] only leaves a `.bak` behind after reading it back, so one
+/// such file is the marker that a generation is a real recovery point. A
+/// generation where every copy failed has nothing to restore and must not
+/// consume one of the [`KEEP_GENERATIONS`] slots.
+fn has_verified_backup(generation: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(generation) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            has_verified_backup(&path)
+        } else {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(BACKUP_SUFFIX))
+        }
+    })
+}
+
+/// Delete old verified generation directories under `dir`, keeping `keep`
+/// including `current`.
+///
+/// Only generations with at least one verified `.bak` are candidates: an empty
+/// or fully failed generation is not a recovery point, is left on disk, and
+/// does not push a real one out of the retention window. `current` is the
+/// generation being written now and is never pruned.
 ///
 /// ponytail: plain blocking unlinks, not `spawn_blocking`. Removing three
 /// directories of a handful of files each is a few dozen `unlink()` calls; the
 /// expensive part of a backup is the `VACUUM INTO`, and that is a subprocess.
-fn prune(dir: &Path, keep: usize) -> usize {
+fn prune(dir: &Path, keep: usize, current: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -286,11 +313,12 @@ fn prune(dir: &Path, keep: usize) -> usize {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
+        .filter(|path| path.as_path() != current && has_verified_backup(path))
         .collect();
     generations.sort();
 
     let mut pruned = 0;
-    let excess = generations.len().saturating_sub(keep);
+    let excess = (generations.len() + 1).saturating_sub(keep);
     for old in generations.into_iter().take(excess) {
         match std::fs::remove_dir_all(&old) {
             Ok(()) => pruned += 1,
@@ -345,6 +373,24 @@ pub async fn run(
     let mut result = BackupResult::default();
     for db in &databases {
         let dest = generation.join(backup_file_name(root, db));
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            result.failed += 1;
+            tracing::error!(
+                agent,
+                db = %db.display(),
+                path = %parent.display(),
+                error = %e,
+                "DATABASE BACKUP FAILED — cannot create the copy's directory"
+            );
+            log_buffer.push(format!(
+                "{prefix} db backup FAILED for {} before {reason} — cannot create {} — {e}",
+                db.display(),
+                parent.display()
+            ));
+            continue;
+        }
         match backup_one(program, db, &dest).await {
             Ok(()) => result.copied += 1,
             Err(e) => {
@@ -363,7 +409,20 @@ pub async fn run(
         }
     }
 
-    result.pruned = prune(&backups, KEEP_GENERATIONS);
+    if result.copied > 0 {
+        result.pruned = prune(&backups, KEEP_GENERATIONS, &generation);
+    } else {
+        // A generation with no verified copy is not a recovery point. Pruning
+        // now would count it and delete a real older one, so repeated failures
+        // would erode every backup this module exists to provide.
+        tracing::warn!(
+            agent,
+            reason,
+            generation = %generation.display(),
+            failed = result.failed,
+            "db backup: no copies succeeded; skipping retention so existing generations survive"
+        );
+    }
 
     tracing::info!(
         agent,
@@ -721,9 +780,97 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, vec!["cron_state.db.bak", "state.db.bak"]);
+        assert_eq!(names, vec!["cron", "state.db.bak"]);
         assert_eq!(row_count(&generation.join("state.db.bak")), 300);
-        assert_eq!(row_count(&generation.join("cron_state.db.bak")), 700);
+        assert_eq!(row_count(&generation.join("cron/state.db.bak")), 700);
+    }
+
+    /// Two databases whose old flattened names were identical (`executions.db`)
+    /// must each get a copy, under paths that mirror their directories.
+    #[tokio::test]
+    async fn test_root_and_nested_databases_with_the_same_name_both_get_a_backup() {
+        if !have_sqlite3() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_db(&root.join("executions.db"), 300);
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        make_db(&root.join("cron/executions.db"), 700);
+
+        let buffer = Arc::new(LogBuffer::new(64));
+        let result = run(&buffer, "hermes", root, SQLITE3, "test").await;
+        assert_eq!(result.copied, 2, "both databases must be copied");
+        assert_eq!(result.failed, 0);
+
+        let generation = std::fs::read_dir(root.join(BACKUP_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(row_count(&generation.join("executions.db.bak")), 300);
+        assert_eq!(row_count(&generation.join("cron/executions.db.bak")), 700);
+    }
+
+    /// Gather every verified copy under `dir`.
+    fn backup_files(dir: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    walk(&path, out);
+                } else if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(BACKUP_SUFFIX))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A generation where every copy failed is not a recovery point. It must
+    /// neither count toward the retention limit nor cause an older verified
+    /// generation to be pruned — otherwise a run of failures erases the
+    /// backups this module exists to provide.
+    #[tokio::test]
+    async fn test_failed_generation_does_not_prune_existing_recovery_points() {
+        if !have_sqlite3() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_db(&root.join("state.db"), 100);
+        let buffer = Arc::new(LogBuffer::new(64));
+        let backups = root.join(BACKUP_DIR);
+
+        // Fill the retention window with real recovery points.
+        for _ in 0..KEEP_GENERATIONS {
+            let result = run(&buffer, "hermes", root, SQLITE3, "test").await;
+            assert_eq!(result.copied, 1);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let before = backup_files(&backups);
+        assert_eq!(before.len(), KEEP_GENERATIONS);
+
+        let result = run(&buffer, "hermes", root, "/bin/false", "test").await;
+        assert_eq!(result.copied, 0, "a failing program cannot copy a database");
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.pruned, 0, "no verified copy means no pruning");
+
+        assert_eq!(
+            backup_files(&backups),
+            before,
+            "every existing recovery point must survive a failed generation"
+        );
     }
 
     /// Retention: without pruning this grows without bound, which is the failure
@@ -754,17 +901,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for name in ["20260101T000000000Z", "20260819T120000000Z", "20260820T"] {
-            std::fs::create_dir_all(root.join(name)).unwrap();
+            let generation = root.join(name);
+            std::fs::create_dir_all(&generation).unwrap();
+            std::fs::write(generation.join("state.db.bak"), b"copy").unwrap();
         }
-        assert_eq!(prune(root, 5), 0, "nothing to prune below the limit");
+        // No `.bak` means no recovery point: not counted, not pruned.
+        std::fs::create_dir_all(root.join("empty-failure")).unwrap();
 
-        assert_eq!(prune(root, 1), 2);
-        let left: Vec<String> = std::fs::read_dir(root)
+        let current = root.join("20260820T");
+        assert_eq!(
+            prune(root, 5, &current),
+            0,
+            "nothing to prune below the limit"
+        );
+
+        assert_eq!(prune(root, 1, &current), 2);
+        let mut left: Vec<String> = std::fs::read_dir(root)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left, vec!["20260820T"], "the newest must survive");
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["20260820T", "empty-failure"],
+            "the current generation and the empty failure must survive"
+        );
     }
 
     #[tokio::test]
