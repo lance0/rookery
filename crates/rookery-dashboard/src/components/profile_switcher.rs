@@ -49,12 +49,13 @@ pub fn ProfileSwitcher(
 
                         let click_name = name.clone();
                         let running = is_running();
+                        // Only a running profile's card is inert: clicking it
+                        // would restart the server it already is. `profile` is
+                        // also set for sleeping, failed and starting servers,
+                        // whose card must stay clickable to wake or retry.
+                        let is_current = is_active && running;
                         let on_click = move |_| {
-                            // Clicking the highlighted card must not POST a
-                            // same-profile swap: the daemon would reject it as a
-                            // no-op, but the local pending flag would still
-                            // close the UI for a round trip that changes nothing.
-                            if busy() || is_active {
+                            if busy() || is_current {
                                 return;
                             }
                             let n = click_name.clone();
@@ -83,7 +84,7 @@ pub fn ProfileSwitcher(
                         };
 
                         view! {
-                            <button class=card_class on:click=on_click disabled=move || busy() || is_active>
+                            <button class=card_class on:click=on_click disabled=move || busy() || is_current>
                                 <div class="profile-name">{name}{default_marker}</div>
                                 <div class="profile-meta">{meta}</div>
                             </button>

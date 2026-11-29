@@ -136,6 +136,19 @@ impl AppState {
                         Some(self.cuda_error_tx.clone()),
                     )
                     .map_err(|e| StartServerError::Start(e.to_string()))?;
+                    // The resident backend may still own a live server even
+                    // when the state says otherwise: a vLLM backend whose
+                    // `compose down` failed keeps its container identity for a
+                    // retry and lands `Failed`. Dropping it would orphan that
+                    // container, so stop it first and keep it if that fails.
+                    if backend.is_running().await
+                        && let Err(e) = backend.stop().await
+                    {
+                        return Err(StartServerError::Start(format!(
+                            "could not stop the resident {:?} backend before replacing it: {e}",
+                            backend.backend_type()
+                        )));
+                    }
                     tracing::info!(
                         profile = %profile_name,
                         from = ?backend.backend_type(),

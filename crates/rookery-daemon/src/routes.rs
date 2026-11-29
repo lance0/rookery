@@ -364,22 +364,6 @@ pub async fn post_swap(
 ) -> Result<Json<ActionResponse>, (StatusCode, Json<serde_json::Value>)> {
     let _op_guard = state.op_lock.lock().await;
 
-    // Swapping to the profile that is already running used to drain and stop
-    // the server only to rebuild the identical backend — a multi-minute outage
-    // for no change. The dashboard disables the active card, but the CLI and a
-    // stale browser tab can still send this, so the daemon short-circuits it
-    // before `Swapping` or any teardown.
-    let current = state.current_state().await;
-    if let rookery_core::state::ServerState::Running { ref profile, .. } = current
-        && profile == &req.profile
-    {
-        return Ok(Json(ActionResponse {
-            success: true,
-            message: format!("already running with profile '{}'", req.profile),
-            status: status_from_state(&current),
-        }));
-    }
-
     // Validate the target profile BEFORE any teardown. A typo'd name used to
     // drain and stop the running server first and only fail at the lookup
     // below, taking the model down for nothing.
@@ -3700,6 +3684,46 @@ mod tests {
             );
         }
 
+        /// A vLLM profile whose model has no `repo`, so compose generation fails
+        /// before any Docker command runs.
+        fn vllm_test_profile() -> rookery_core::config::Profile {
+            rookery_core::config::Profile {
+                sglang: None,
+                model: "test_model".into(),
+                port: 19877,
+                llama_server: None,
+                vllm: Some(VllmConfig {
+                    docker_image: "vllm/vllm-openai:latest".into(),
+                    gpu_memory_utilization: 0.9,
+                    max_num_seqs: None,
+                    max_num_batched_tokens: None,
+                    max_model_len: None,
+                    quantization: None,
+                    tool_call_parser: None,
+                    kv_cache_dtype: None,
+                    extra_args: vec![],
+                }),
+                ctx_size: 1024,
+                threads: 1,
+                threads_batch: 1,
+                batch_size: 512,
+                ubatch_size: 256,
+                gpu_layers: 0,
+                gpu_index: None,
+                cache_type_k: "f16".into(),
+                cache_type_v: "f16".into(),
+                flash_attention: false,
+                reasoning_budget: 0,
+                chat_template: None,
+                temp: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                min_p: 0.0,
+                aliases: vec![],
+                extra_args: vec![],
+            }
+        }
+
         // --- 8b. POST /api/start for a profile with a different engine → the
         // resident llama-server backend is replaced before start() ---
         //
@@ -3718,44 +3742,9 @@ mod tests {
             let (_dir, state) = build_test_app_state(None);
             {
                 let mut config = state.config.write().await;
-                config.profiles.insert(
-                    "vllm_test".into(),
-                    rookery_core::config::Profile {
-                        sglang: None,
-                        model: "test_model".into(),
-                        port: 19877,
-                        llama_server: None,
-                        vllm: Some(VllmConfig {
-                            docker_image: "vllm/vllm-openai:latest".into(),
-                            gpu_memory_utilization: 0.9,
-                            max_num_seqs: None,
-                            max_num_batched_tokens: None,
-                            max_model_len: None,
-                            quantization: None,
-                            tool_call_parser: None,
-                            kv_cache_dtype: None,
-                            extra_args: vec![],
-                        }),
-                        ctx_size: 1024,
-                        threads: 1,
-                        threads_batch: 1,
-                        batch_size: 512,
-                        ubatch_size: 256,
-                        gpu_layers: 0,
-                        gpu_index: None,
-                        cache_type_k: "f16".into(),
-                        cache_type_v: "f16".into(),
-                        flash_attention: false,
-                        reasoning_budget: 0,
-                        chat_template: None,
-                        temp: 0.7,
-                        top_p: 0.8,
-                        top_k: 20,
-                        min_p: 0.0,
-                        aliases: vec![],
-                        extra_args: vec![],
-                    },
-                );
+                config
+                    .profiles
+                    .insert("vllm_test".into(), vllm_test_profile());
             }
 
             assert_eq!(
@@ -3790,6 +3779,41 @@ mod tests {
                 }
                 other => panic!("expected Failed for vllm_test, got {other:?}"),
             }
+        }
+
+        // --- 8c. start for a different engine while the resident backend still
+        // owns a server that will not stop → refuse, keep the old backend ---
+        //
+        // A vLLM backend whose `compose down` failed lands `Failed` but keeps
+        // its container. Replacing it would drop the only handle on that
+        // container, so `start_profile` must stop it first and, when the stop
+        // fails, leave it in place.
+        #[tokio::test]
+        async fn test_start_keeps_resident_backend_when_its_stop_fails() {
+            let (_dir, state) = build_test_app_state(Some(Box::new(StopFailsBackend::new(true))));
+            state
+                .config
+                .write()
+                .await
+                .profiles
+                .insert("vllm_test".into(), vllm_test_profile());
+
+            let result = state.start_profile("vllm_test", false).await;
+            assert!(
+                matches!(result, Err(crate::app_state::StartServerError::Start(_))),
+                "a failed stop of the resident backend must fail the start"
+            );
+
+            let backend = state.backend.lock().await;
+            assert_eq!(
+                backend.backend_type(),
+                BackendType::LlamaServer,
+                "the resident backend must not be replaced when it cannot be stopped"
+            );
+            assert!(
+                backend.is_running().await,
+                "the surviving server must stay owned by the resident backend"
+            );
         }
 
         // --- 9. POST /api/stop when running → triggers backend.stop(), transitions to Stopped ---
@@ -4482,18 +4506,12 @@ mod tests {
 
         /// Helper: create a MockBackend running on a given port.
         fn mock_backend_on_port(port: u16) -> MockBackend {
-            mock_backend_on_port_with_profile(port, "test")
-        }
-
-        /// Helper: create a MockBackend running on a given port with a chosen
-        /// profile name, so a swap target can differ from the running one.
-        fn mock_backend_on_port_with_profile(port: u16, profile: &str) -> MockBackend {
             MockBackend::running_with(BackendInfo {
                 start_ticks: None,
                 pid: Some(99999),
                 container_id: None,
                 port,
-                profile: profile.into(),
+                profile: "test".into(),
                 started_at: chrono::Utc::now(),
                 backend_type: BackendType::LlamaServer,
                 command_line: vec!["mock-server".into()],
@@ -4624,14 +4642,16 @@ mod tests {
             let _ = shutdown_tx.send(());
         }
 
-        // --- 12d. POST /api/swap with the already-running profile → no-op ---
+        // --- 12d. POST /api/swap with the already-running profile → restarts ---
         //
-        // LAN-3519: a same-profile swap used to set `Swapping`, drain for 5s,
-        // stop the server and rebuild the identical backend, taking the model
-        // down for a change that is not a change. It must return success
-        // without touching the running backend.
+        // `rookery reload` then `rookery swap <same profile>` is the documented
+        // way to apply edited flags, and it is the manual lever for bouncing a
+        // server. A same-profile swap must therefore drain and stop the running
+        // server and start a fresh backend, not short-circuit as a no-op. The
+        // new real backend cannot start in test, so the 500 proves the start
+        // was attempted and the stopped mock proves the old server went down.
         #[tokio::test]
-        async fn test_route_swap_same_profile_is_noop() {
+        async fn test_route_swap_same_profile_restarts() {
             let (mock_port, shutdown_tx) = spawn_mock_llama_server().await;
 
             let backend = mock_backend_on_port(mock_port);
@@ -4639,8 +4659,6 @@ mod tests {
             sync_state_from_backend(&state).await;
 
             let app = test_router_full(state.clone());
-            let started = std::time::Instant::now();
-
             let req = Request::builder()
                 .method("POST")
                 .uri("/api/swap")
@@ -4649,34 +4667,16 @@ mod tests {
                 .unwrap();
 
             let resp = app.oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["success"], true);
-            assert!(
-                json["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("already running"),
-                "no-op swap should say so, got: {json}"
-            );
-
-            // The server was never drained or stopped. The 5s drain alone
-            // would blow this bound if the early return regressed.
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "same-profile swap must not run the 5s drain"
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "same-profile swap must attempt a fresh start"
             );
             assert!(
-                state.backend.lock().await.is_running().await,
-                "same-profile swap must leave the server running"
+                !state.backend.lock().await.is_running().await,
+                "same-profile swap must stop the running server"
             );
             assert!(!state.backend.lock().await.is_draining());
-            assert!(matches!(
-                state.current_state().await,
-                rookery_core::state::ServerState::Running { .. }
-            ));
 
             let _ = shutdown_tx.send(());
         }
@@ -4692,9 +4692,7 @@ mod tests {
         async fn test_route_swap_aborts_when_shutting_down() {
             let (mock_port, shutdown_tx) = spawn_mock_llama_server().await;
 
-            // Running profile differs from the swap target so the same-profile
-            // no-op does not short-circuit before the shutdown guard.
-            let backend = mock_backend_on_port_with_profile(mock_port, "other");
+            let backend = mock_backend_on_port(mock_port);
             let (_dir, state) = build_test_app_state(Some(Box::new(backend)));
             sync_state_from_backend(&state).await;
 
