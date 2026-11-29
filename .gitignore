@@ -11,3 +11,5 @@ CLAUDE.md
 .factory/
 # Makefile generated
 rookery.service.generated
+# trunk 0.22 leaves an empty lock file in dist/
+crates/rookery-dashboard/dist/.trunk-lock

@@ -5,7 +5,7 @@
 - Rust toolchain (stable)
 - NVIDIA GPU with CUDA support
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) built with CUDA (see [Building llama.cpp](#building-llamacpp) below)
-- Trunk (for dashboard): `cargo install trunk`
+- Trunk (for dashboard): `cargo install trunk --version 0.22.2 --locked` (the version CI and releases use)
 
 ## Build
 

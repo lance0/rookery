@@ -7,7 +7,7 @@
 - Rust 1.88+ (stable)
 - NVIDIA GPU with CUDA drivers (for NVML)
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) built with CUDA
-- [Trunk](https://trunkrs.dev/) for dashboard: `cargo install trunk`
+- [Trunk](https://trunkrs.dev/) for dashboard: `cargo install trunk --version 0.22.2 --locked` (the version CI and releases use)
 - wasm32 target: `rustup target add wasm32-unknown-unknown`
 
 ### Enable the git hooks

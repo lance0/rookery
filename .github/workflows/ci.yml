@@ -68,7 +68,7 @@ jobs:
           workspaces: crates/rookery-dashboard
       - uses: jetli/trunk-action@v0.5.1
         with:
-          version: latest
+          version: v0.22.2
 
       # The dashboard crate is `exclude`d from the workspace, so every other job
       # here skips it entirely. Without this job a dashboard change that does not
