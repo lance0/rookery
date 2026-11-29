@@ -138,6 +138,8 @@ Download from [GitHub Releases](https://github.com/lance0/rookery/releases):
 
 ```bash
 curl -LO https://github.com/lance0/rookery/releases/latest/download/rookery-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/lance0/rookery/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
 tar xzf rookery-*.tar.gz
 sudo mv rookeryd rookery /usr/local/bin/
 ```

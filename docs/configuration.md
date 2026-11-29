@@ -58,8 +58,9 @@ comes back on the response and the running server and agents are left untouched.
 ```toml
 llama_server = "/path/to/llama-server"    # path to llama-server binary
 default_profile = "qwen_fast"              # profile used when no name specified
-listen = "0.0.0.0:3131"                   # daemon listen address
-api_key = "rky-..."                        # optional shared bearer token, unset/empty disables auth
+listen = "127.0.0.1:3000"                 # daemon listen address (loopback-only default)
+# api_key = "rky-..."                      # optional shared bearer token, unset/empty disables auth
+                                           # generate one with: rookery auth generate
 auto_start = true                          # start default profile on daemon boot
 idle_timeout = 1800                        # seconds before auto-sleep; 0/omitted disables
 model_dirs = ["/mnt/models"]              # extra dirs to scan for model files (optional)
