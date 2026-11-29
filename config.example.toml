@@ -211,8 +211,9 @@ data_dir = "/path/to/agent/data"
 # kv_cache_dtype = "fp8_e4m3"
 # attention_backend = "flashinfer"   # trtllm_mha is SM100-only
 # chunked_prefill_size = 1024
-# On SGLang v0.5.23+ the cuda_graph_max_bs key is gone (see docs/configuration.md);
-# pass the decode width with extra_args = ["--cuda-graph-max-bs-decode", "1"].
+# Don't set cuda_graph_max_bs on SGLang v0.5.23+: rookery passes it as
+# --cuda-graph-max-bs, which that version removed. Pass the decode width with
+# extra_args = ["--cuda-graph-max-bs-decode", "1"] instead.
 # cuda_graph_backend_prefill = "disabled"
 # max_running_requests = 1
 # reasoning_parser = "qwen3"

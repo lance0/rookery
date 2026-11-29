@@ -309,7 +309,7 @@ enable_metrics = true        # default; the dashboard scrapes /metrics
 hf_cache = "/path/to/hf/cache"   # optional; defaults to $HF_HOME, else ~/.cache/huggingface
 ```
 
-`cuda_graph_max_bs` was removed here. It passes `--cuda-graph-max-bs`, which
+This example leaves `cuda_graph_max_bs` unset. The key passes `--cuda-graph-max-bs`, which
 SGLang v0.5.23 removed; on that image it fails at startup with an "ambiguous
 option" error, because the flag was split into `--cuda-graph-max-bs-decode` and
 `--cuda-graph-max-bs-prefill`. On v0.5.23 and later, leave the key unset and
