@@ -453,13 +453,16 @@ pub async fn post_swap(
             state.backend.lock().await.set_draining(false);
         };
 
-        // Drain period
+        // Drain period, then stop the old backend. The stop is unconditional:
+        // is_running() can be false while a backend still owns something (a
+        // vLLM `up -d` that never yielded a container id), and the old backend
+        // is dropped below. stop() is a no-op when it owns nothing.
         if was_draining {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if let Err(e) = state.backend.lock().await.stop().await {
-                clear_drain().await;
-                return Err(e);
-            }
+        }
+        if let Err(e) = state.backend.lock().await.stop().await {
+            clear_drain().await;
+            return Err(e);
         }
 
         // Drain served its purpose — clear it on the old backend before proceeding.
@@ -1068,24 +1071,32 @@ pub async fn post_chat(
     let port = match state.current_state().await {
         rookery_core::state::ServerState::Running { port, .. } => port,
         rookery_core::state::ServerState::Sleeping { .. } => {
-            let _op_guard = state.op_lock.lock().await;
-            match state.current_state().await {
-                rookery_core::state::ServerState::Running { port, .. } => port,
-                rookery_core::state::ServerState::Sleeping { profile, .. } => {
-                    tracing::info!(profile = %profile, "waking sleeping server for inference request");
-                    match state.start_profile(&profile, true).await {
-                        Ok(rookery_core::state::ServerState::Running { port, .. }) => port,
-                        Ok(_) => {
-                            state.metrics.inc_chat_error();
-                            return Err(StatusCode::SERVICE_UNAVAILABLE);
-                        }
-                        Err(e) => {
-                            state.metrics.inc_chat_error();
-                            tracing::error!(error = %e, profile = %profile, "failed to wake sleeping server");
-                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            // Wake in a task that owns op_lock, so a client that hangs up mid-wake
+            // cannot abandon the start halfway (see run_to_completion).
+            let wake_state = state.clone();
+            let woke = tokio::spawn(async move {
+                let _op_guard = wake_state.op_lock.lock().await;
+                match wake_state.current_state().await {
+                    rookery_core::state::ServerState::Running { port, .. } => Some(port),
+                    rookery_core::state::ServerState::Sleeping { profile, .. } => {
+                        tracing::info!(profile = %profile, "waking sleeping server for inference request");
+                        match wake_state.start_profile(&profile, true).await {
+                            Ok(rookery_core::state::ServerState::Running { port, .. }) => {
+                                Some(port)
+                            }
+                            Ok(_) => None,
+                            Err(e) => {
+                                tracing::error!(error = %e, profile = %profile, "failed to wake sleeping server");
+                                None
+                            }
                         }
                     }
+                    _ => None,
                 }
+            })
+            .await;
+            match woke {
+                Ok(Some(port)) => port,
                 _ => {
                     state.metrics.inc_chat_error();
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -3989,6 +4000,34 @@ mod tests {
             assert!(
                 backend.is_running().await,
                 "the surviving server must stay owned by the resident backend"
+            );
+        }
+
+        /// is_running() can be false while a backend still owns something (a
+        /// vLLM `up -d` that never yielded a container id). Replacing it must
+        /// still call stop(), not drop it on is_running()'s word.
+        #[tokio::test]
+        async fn test_start_stops_resident_backend_even_when_not_running() {
+            let resident = StopFailsBackend::new(true);
+            resident
+                .running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let (_dir, state) = build_test_app_state(Some(Box::new(resident)));
+            state
+                .config
+                .write()
+                .await
+                .profiles
+                .insert("vllm_test".into(), vllm_test_profile());
+
+            let result = state.start_profile("vllm_test", false).await;
+            assert!(
+                matches!(result, Err(crate::app_state::StartServerError::Start(_))),
+                "the resident backend's stop() must run (and its failure fail the start)"
+            );
+            assert_eq!(
+                state.backend.lock().await.backend_type(),
+                BackendType::LlamaServer
             );
         }
 

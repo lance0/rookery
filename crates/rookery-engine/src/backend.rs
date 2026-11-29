@@ -810,6 +810,7 @@ impl InferenceBackend for VllmBackend {
                     Ok(_) => {
                         *self.container_id.lock().await = None;
                         *self.info.lock().await = None;
+                        self.up_issued.store(false, Ordering::SeqCst);
                     }
                     Err(down_err) => {
                         tracing::error!(
@@ -1365,6 +1366,18 @@ impl InferenceBackend for SglangBackend {
         Self::check_docker_available().await?;
 
         let name = Self::container_name_for(profile);
+        // A name kept from an earlier start of another profile (its removal
+        // failed) is the only handle on that container. Remove it before this
+        // start overwrites the name.
+        if self
+            .container_name
+            .lock()
+            .await
+            .as_deref()
+            .is_some_and(|recorded| recorded != name)
+        {
+            self.stop().await?;
+        }
         Self::remove_stale_container(&name).await;
 
         tracing::info!(profile, container = %name, "starting SGLang via docker run");
