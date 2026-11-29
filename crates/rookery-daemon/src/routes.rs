@@ -213,7 +213,12 @@ pub async fn post_stop(
     state.agent_manager.set_dependency_bounce_suppressed(false);
 
     let stop_result = match current {
-        rookery_core::state::ServerState::Running { .. } => state.backend.lock().await.stop().await,
+        rookery_core::state::ServerState::Running { .. }
+        | rookery_core::state::ServerState::Failed { .. } => {
+            // A failed start or swap can leave a container alive behind a
+            // `Failed` state; stop it rather than forgetting it.
+            state.backend.lock().await.stop().await
+        }
         _ => Ok(()),
     };
 
@@ -3721,6 +3726,58 @@ mod tests {
                 matches!(backend_state, rookery_core::state::ServerState::Stopped),
                 "backend should be stopped after POST /api/stop"
             );
+        }
+
+        // --- 9b. POST /api/stop on `Failed` → still issues backend.stop() ---
+        //
+        // A failed start/swap can leave a process or container alive behind
+        // `Failed`; post_stop used to skip the backend and report the server
+        // stopped while the container kept the GPU.
+        #[tokio::test]
+        async fn test_route_stop_when_failed_stops_backend() {
+            let running_info = BackendInfo {
+                pid: Some(12345),
+                container_id: Some("deadbeef".into()),
+                port: 8081,
+                profile: "test".into(),
+                started_at: chrono::Utc::now(),
+                backend_type: BackendType::Vllm,
+                command_line: vec!["mock-server".into()],
+                exe_path: None,
+            };
+            let backend = MockBackend::running_with(running_info);
+            let (_dir, state) = build_test_app_state(Some(Box::new(backend)));
+            state
+                .set_server_state(rookery_core::state::ServerState::Failed {
+                    last_error: "did not become healthy".into(),
+                    profile: "test".into(),
+                    since: chrono::Utc::now(),
+                })
+                .await;
+            assert!(
+                state.backend.lock().await.is_running().await,
+                "setup: the backend is alive behind the Failed state"
+            );
+
+            let app = test_router(state.clone());
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/stop")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            assert!(
+                !state.backend.lock().await.is_running().await,
+                "stop on Failed must call backend.stop(), not just forget the container"
+            );
+            assert!(matches!(
+                state.current_state().await,
+                rookery_core::state::ServerState::Stopped
+            ));
         }
 
         // --- 10. POST /api/stop when stopped → 200 no-op ---
