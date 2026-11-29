@@ -100,6 +100,139 @@ pub trait InferenceBackend: Send + Sync {
     fn set_draining(&self, draining: bool);
 }
 
+// ── Container startup supervision ─────────────────────────────────────────
+
+/// How often a starting container is probed for liveness while its health
+/// endpoint is polled.
+const CONTAINER_LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Outcome of waiting for a containerized backend to answer its health endpoint.
+#[derive(Debug)]
+enum HealthWait {
+    /// The endpoint answered successfully.
+    Healthy,
+    /// The health wait itself gave up.
+    TimedOut(health::HealthError),
+    /// The container disappeared while the endpoint was being polled.
+    ContainerGone,
+}
+
+/// Wait for `port` to answer health while periodically confirming the container
+/// that should be serving it is still alive.
+///
+/// A cold start that dies at load time (bad argv, missing weight, OOM) never
+/// answers health, so without the liveness probe `start()` burns the full
+/// multi-minute budget and then reports a timeout instead of the crash that
+/// actually happened.
+async fn wait_for_health_or_liveness<F, Fut>(
+    port: u16,
+    timeout: std::time::Duration,
+    probe_interval: std::time::Duration,
+    mut is_alive: F,
+) -> HealthWait
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let health = health::wait_for_health(port, timeout);
+    tokio::pin!(health);
+
+    let mut ticker = tokio::time::interval(probe_interval);
+    // `interval`'s first tick is immediate; swallow it so a container that has
+    // only just been created is not mistaken for a dead one before Docker has
+    // settled its state.
+    ticker.tick().await;
+
+    let mut consecutive_dead = 0u32;
+    loop {
+        tokio::select! {
+            result = &mut health => {
+                return match result {
+                    Ok(()) => HealthWait::Healthy,
+                    Err(e) => HealthWait::TimedOut(e),
+                };
+            }
+            _ = ticker.tick() => {
+                // The probe runs inside this arm, so the health future is not
+                // polled meanwhile; bound it so a wedged Docker daemon cannot
+                // outlast the health timeout. A timed-out probe is "unknown"
+                // and treated as alive.
+                let alive = tokio::time::timeout(probe_interval, is_alive())
+                    .await
+                    .unwrap_or(true);
+                if alive {
+                    consecutive_dead = 0;
+                } else {
+                    // The probes map any docker CLI error to "not running", so
+                    // one miss may be a CLI hiccup; only a repeat ends a cold
+                    // start that may be minutes into loading.
+                    consecutive_dead += 1;
+                    if consecutive_dead >= 2 {
+                        return HealthWait::ContainerGone;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `docker <args>` captured as one string, for reporting a dying container's
+/// output before it is removed. `None` when Docker cannot produce any.
+async fn docker_log_tail(args: &[&str]) -> Option<String> {
+    let out = tokio::process::Command::new("docker")
+        .args(args)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // `docker logs` writes the container's stdout to our stdout and its stderr
+    // to our stderr; startup failures are usually on the latter.
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Report a container's final log output before its container — and with it its
+/// logs — is destroyed.
+///
+/// SGLang containers deliberately do not use `--rm` so a crash stays
+/// diagnosable; a start() path that removes one must not take the evidence with
+/// it silently.
+fn report_log_tail(container: &str, reason: &str, tail: Option<String>, log_buffer: &LogBuffer) {
+    match tail.filter(|t| !t.trim().is_empty()) {
+        Some(text) => tracing::error!(
+            container,
+            reason,
+            "removing container; last log output:\n{}",
+            text.trim_end()
+        ),
+        None => {
+            let buffered = log_buffer.last_n(40);
+            if buffered.is_empty() {
+                tracing::error!(
+                    container,
+                    reason,
+                    "removing container; no log output was captured"
+                );
+            } else {
+                tracing::error!(
+                    container,
+                    reason,
+                    "removing container; last captured log output:\n{}",
+                    buffered.join("\n")
+                );
+            }
+        }
+    }
+}
+
 // ── LlamaServerBackend ────────────────────────────────────────────────
 
 /// Wraps the existing `ProcessManager` to implement `InferenceBackend`.
@@ -351,6 +484,13 @@ impl VllmBackend {
         Ok(id)
     }
 
+    /// Tail of the compose project's logs, for the start-failure error path.
+    async fn compose_log_tail(&self, lines: usize) -> Option<String> {
+        let path = self.compose_file_path.to_str()?;
+        let tail = lines.to_string();
+        docker_log_tail(&["compose", "-f", path, "logs", "--no-color", "--tail", &tail]).await
+    }
+
     /// Spawn a background task that captures logs from `docker compose logs -f --no-color`
     /// and pipes each line into the shared LogBuffer with a `[vllm]` prefix.
     ///
@@ -500,21 +640,59 @@ impl InferenceBackend for VllmBackend {
         *self.info.lock().await = Some(backend_info.clone());
 
         // Poll health endpoint with exponential backoff, on the vLLM cold-start
-        // budget rather than llama-server's.
-        match health::wait_for_health(prof.port, VLLM_HEALTH_TIMEOUT).await {
-            Ok(()) => {
+        // budget rather than llama-server's. The container is probed alongside:
+        // one that exited at load time (missing weight, bad argv, OOM) never
+        // answers, and waiting out the full budget would report a timeout
+        // instead of the crash that actually happened.
+        match wait_for_health_or_liveness(
+            prof.port,
+            VLLM_HEALTH_TIMEOUT,
+            CONTAINER_LIVENESS_INTERVAL,
+            || self.is_container_running(),
+        )
+        .await
+        {
+            HealthWait::Healthy => {
                 tracing::info!(profile, port = prof.port, "vLLM health check passed");
             }
-            Err(e) => {
-                tracing::error!(error = %e, "vLLM did not become healthy in time, stopping container");
-                // Stop on health failure
-                let _ = self.docker_compose_cmd(&["down"]).await;
-                *self.container_id.lock().await = None;
-                *self.info.lock().await = None;
-                return Err(Error::ConfigValidation(format!(
-                    "vLLM container did not become healthy within {VLLM_HEALTH_TIMEOUT:?} \
-                     (weight download and CUDA graph capture can be slow on a cold cache): {e}"
-                )));
+            outcome => {
+                let (reason, detail) = match &outcome {
+                    HealthWait::ContainerGone => (
+                        "container exited during startup",
+                        format!("vLLM container '{cid}' exited before it became healthy"),
+                    ),
+                    HealthWait::TimedOut(e) => (
+                        "health check timed out",
+                        format!(
+                            "vLLM container did not become healthy within {VLLM_HEALTH_TIMEOUT:?} \
+                             (weight download and CUDA graph capture can be slow on a cold cache): {e}"
+                        ),
+                    ),
+                    HealthWait::Healthy => unreachable!("healthy branch handled above"),
+                };
+                tracing::error!(container_id = %cid, reason, "vLLM start failed, cleaning up");
+                let tail = self.compose_log_tail(60).await;
+                report_log_tail(&cid, reason, tail, &self.log_buffer);
+
+                // `container_id` is the only handle `stop()` has. Clear it only
+                // once the teardown provably succeeded — otherwise a later stop
+                // reports success while the container still holds the GPU — and
+                // return the original health error either way.
+                match self.docker_compose_cmd(&["down"]).await {
+                    Ok(_) => {
+                        *self.container_id.lock().await = None;
+                        *self.info.lock().await = None;
+                    }
+                    Err(down_err) => {
+                        tracing::error!(
+                            container_id = %cid,
+                            error = %down_err,
+                            "failed to remove the unhealthy vLLM container; keeping its \
+                             identity so stop() can retry"
+                        );
+                    }
+                }
+                return Err(Error::ConfigValidation(detail));
             }
         }
 
@@ -670,6 +848,14 @@ fn user_friendly_io_error(e: &std::io::Error) -> String {
 /// tuned for an mmap'd local binary.
 const SGLANG_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long `start()` waits for `docker run` to produce a container.
+///
+/// A first run pulls the image inside this window (multi-GB, cold network), so
+/// this is a pull budget, not a container-creation budget. The `docker run`
+/// client exiting is the fast failure signal; the bound only covers a client
+/// that is wedged rather than working.
+const SGLANG_CONTAINER_APPEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
 /// Docker-based SGLang backend, driven by plain `docker run` rather than compose.
 ///
 /// Unlike [`VllmBackend`] there is no compose file: the container is fully
@@ -687,6 +873,13 @@ pub struct SglangBackend {
     daemon_error_tx: Option<watch::Sender<Option<BackendErrorEvent>>>,
     info: Mutex<Option<BackendInfo>>,
     log_task: Mutex<Option<JoinHandle<()>>>,
+    /// Supervisor for the detached `docker run` client.
+    ///
+    /// `docker run` without `-d` stays attached for the container's lifetime;
+    /// the client is only needed to reap it and to make a failed first run
+    /// abortable. Kept here so the poll-failure and stop paths can end it
+    /// instead of leaking a process (and, with `kill_on_drop(true)`, its child).
+    run_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SglangBackend {
@@ -706,6 +899,7 @@ impl SglangBackend {
             daemon_error_tx,
             info: Mutex::new(None),
             log_task: Mutex::new(None),
+            run_task: Mutex::new(None),
         }
     }
 
@@ -741,12 +935,38 @@ impl SglangBackend {
     /// where `docker run` fails on the name while `inspect`/`rm` both report
     /// "no such container". Best-effort: failures here are not fatal.
     async fn remove_stale_container(name: &str) {
-        let _ = tokio::process::Command::new("docker")
+        let _ = Self::remove_container(name).await;
+    }
+
+    /// `docker rm -f` the named container, treating "already gone" as success.
+    ///
+    /// Unlike [`Self::remove_stale_container`], the caller gets the failure so a
+    /// start() cleanup path can keep the identity when the container survives.
+    async fn remove_container(name: &str) -> Result<()> {
+        let out = tokio::process::Command::new("docker")
             .args(["rm", "-f", name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+            .output()
+            .await
+            .map_err(Error::Io)?;
+
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("no such container") || lower.contains("is not running") {
+            return Ok(());
+        }
+        Err(Error::ConfigValidation(format!(
+            "failed to remove SGLang container '{name}': {}",
+            sanitize_docker_error(&stderr)
+        )))
+    }
+
+    /// Last `lines` lines of the named container's output, for error reporting.
+    async fn container_log_tail(name: &str, lines: usize) -> Option<String> {
+        let tail = lines.to_string();
+        docker_log_tail(&["logs", "--tail", &tail, name]).await
     }
 
     async fn is_container_running_named(name: &str) -> bool {
@@ -1020,14 +1240,16 @@ impl InferenceBackend for SglangBackend {
             .args(&argv)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(false)
+            // Aborting the supervisor below must take the attached client with
+            // it; otherwise a failed first run leaves `docker run` blocked.
+            .kill_on_drop(true)
             .spawn()
             .map_err(Error::Io)?;
 
         // `docker run` without -d stays attached; detach the supervisor task and
         // let readiness be decided by the health endpoint.
         let name_for_wait = name.clone();
-        tokio::spawn(async move {
+        let run_task = tokio::spawn(async move {
             if let Some(stderr) = child.stderr.take() {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
@@ -1036,26 +1258,43 @@ impl InferenceBackend for SglangBackend {
             }
             let _ = child.wait().await;
         });
+        // A start() that never reached a stop() must not leak the previous
+        // supervisor; abort any task this replaces.
+        if let Some(old) = self.run_task.lock().await.replace(run_task) {
+            old.abort();
+        }
 
         let cid = {
-            // The container needs a moment to exist before inspect succeeds.
+            // The container needs a moment to exist before inspect succeeds, and
+            // a first run pulls the image here: multi-GB, potentially minutes.
+            // Keep polling while the `docker run` client is alive instead of
+            // giving up after a fixed short window; a client that has exited
+            // without a container appearing (bad argv, failed pull) fails now.
+            let deadline = tokio::time::Instant::now() + SGLANG_CONTAINER_APPEAR_TIMEOUT;
             let mut last_err = None;
-            let mut found = None;
-            for _ in 0..30 {
+            let found = loop {
                 match Self::container_id_for(&name).await {
-                    Ok(id) => {
-                        found = Some(id);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
+                    Ok(id) => break Some(id),
+                    Err(e) => last_err = Some(e),
                 }
-            }
+
+                let run_finished = match self.run_task.lock().await.as_ref() {
+                    Some(task) => task.is_finished(),
+                    None => true,
+                };
+                if run_finished || tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            };
             match found {
                 Some(id) => id,
                 None => {
+                    // Nothing else will reap this client; end it before removing
+                    // any container it managed to create.
+                    if let Some(task) = self.run_task.lock().await.take() {
+                        task.abort();
+                    }
                     Self::remove_stale_container(&name).await;
                     return Err(last_err.unwrap_or_else(|| {
                         Error::ConfigValidation(
@@ -1085,22 +1324,71 @@ impl InferenceBackend for SglangBackend {
 
         self.spawn_log_capture(name.clone(), cid.clone()).await;
 
-        match health::wait_for_health(prof.port, SGLANG_HEALTH_TIMEOUT).await {
-            Ok(()) => tracing::info!(profile, port = prof.port, "SGLang health check passed"),
-            Err(e) => {
-                tracing::error!(error = %e, "SGLang did not become healthy in time, stopping container");
-                Self::remove_stale_container(&name).await;
-                if let Some(t) = self.log_task.lock().await.take() {
-                    t.abort();
+        match wait_for_health_or_liveness(
+            prof.port,
+            SGLANG_HEALTH_TIMEOUT,
+            CONTAINER_LIVENESS_INTERVAL,
+            || Self::is_container_running_named(&name),
+        )
+        .await
+        {
+            HealthWait::Healthy => {
+                tracing::info!(profile, port = prof.port, "SGLang health check passed")
+            }
+            outcome => {
+                let (reason, detail) = match &outcome {
+                    HealthWait::ContainerGone => (
+                        "container exited during startup",
+                        format!(
+                            "SGLang container '{name}' ({cid}) exited before it became healthy"
+                        ),
+                    ),
+                    HealthWait::TimedOut(e) => (
+                        "health check timed out",
+                        format!(
+                            "SGLang container did not become healthy within {SGLANG_HEALTH_TIMEOUT:?} \
+                             (weight load plus CUDA graph capture is routinely 60-90 s, longer on a \
+                             cold page cache): {e}"
+                        ),
+                    ),
+                    HealthWait::Healthy => unreachable!("healthy branch handled above"),
+                };
+                tracing::error!(
+                    container = %name,
+                    container_id = %cid,
+                    reason,
+                    "SGLang start failed, cleaning up"
+                );
+                // The container is not started with --rm precisely so a crash
+                // stays diagnosable; report its output before destroying it.
+                let tail = Self::container_log_tail(&name, 60).await;
+                report_log_tail(&name, reason, tail, &self.log_buffer);
+
+                // Keep the identity unless the container is provably gone, so a
+                // later stop() can retry instead of reporting success while the
+                // container still holds the GPU.
+                match Self::remove_container(&name).await {
+                    Ok(()) => {
+                        if let Some(t) = self.log_task.lock().await.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = self.run_task.lock().await.take() {
+                            t.abort();
+                        }
+                        *self.container_name.lock().await = None;
+                        *self.container_id.lock().await = None;
+                        *self.info.lock().await = None;
+                    }
+                    Err(remove_err) => {
+                        tracing::error!(
+                            container = %name,
+                            error = %remove_err,
+                            "failed to remove the unhealthy SGLang container; keeping its \
+                             identity so stop() can retry"
+                        );
+                    }
                 }
-                *self.container_name.lock().await = None;
-                *self.container_id.lock().await = None;
-                *self.info.lock().await = None;
-                return Err(Error::ConfigValidation(format!(
-                    "SGLang container did not become healthy within {SGLANG_HEALTH_TIMEOUT:?} \
-                     (weight load plus CUDA graph capture is routinely 60-90 s, longer on a \
-                     cold page cache): {e}"
-                )));
+                return Err(Error::ConfigValidation(detail));
             }
         }
 
@@ -1114,6 +1402,14 @@ impl InferenceBackend for SglangBackend {
         };
 
         tracing::info!(container = %name, "stopping SGLang container");
+
+        // Teardown from here is by container name, so the attached `docker run`
+        // client has no remaining job. Abort it (and, via kill_on_drop, its
+        // child) before the container is removed; a failed stop below keeps the
+        // identity and retries by name, not through this client.
+        if let Some(task) = self.run_task.lock().await.take() {
+            task.abort();
+        }
 
         let out = tokio::process::Command::new("docker")
             .args(["stop", "-t", "20", &name])
@@ -4211,5 +4507,202 @@ mod sglang_tests {
     fn sglang_backend_is_object_safe() {
         let lb = Arc::new(LogBuffer::new(16));
         let _b: Box<dyn InferenceBackend> = Box::new(SglangBackend::new(lb));
+    }
+
+    /// Signals when the supervisor future is dropped, which is what `abort`
+    /// does to a task parked on a pending future.
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A first-run `docker run` supervisor must not outlive a stop(): the field
+    /// has to be taken (cleared) and the task aborted. Docker itself may be
+    /// absent — the abort happens before the engine is touched either way.
+    #[tokio::test]
+    async fn stop_aborts_and_clears_run_task() {
+        let backend = SglangBackend::new(Arc::new(LogBuffer::new(16)));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        // Capture the guard itself, not a value created inside the async body:
+        // a task aborted before its first poll never runs the body, but always
+        // drops its captured state.
+        let guard = DropFlag(dropped.clone());
+        let handle = tokio::spawn(async move {
+            let _flag = guard;
+            std::future::pending::<()>().await;
+        });
+        *backend.run_task.lock().await = Some(handle);
+        // stop() is a no-op without a container identity, so model one.
+        *backend.container_name.lock().await = Some("rookery-sglang-test".into());
+        *backend.container_id.lock().await = Some("deadbeef".into());
+
+        // Bound the docker call so a wedged engine cannot hang the test; the
+        // run_task must already be cleared before that call is reached.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), backend.stop()).await;
+
+        assert!(
+            backend.run_task.lock().await.is_none(),
+            "stop() must take (clear) the run_task field"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stop() must abort the docker run supervisor"
+        );
+    }
+
+    /// A container that disappears during startup must fail the wait almost
+    /// immediately, not after the full multi-minute health budget.
+    #[tokio::test]
+    async fn liveness_probe_fails_fast_when_container_is_gone() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener); // nothing will ever answer health here
+
+        let started = std::time::Instant::now();
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_millis(10),
+            || async { false },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::ContainerGone),
+            "expected ContainerGone, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a dead container must not burn the health budget, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A live container keeps the normal health budget; the probe must not
+    /// shortcut a slow but legitimate cold start.
+    #[tokio::test]
+    async fn liveness_probe_keeps_waiting_while_container_is_alive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+            || async { true },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::TimedOut(_)),
+            "an alive container waits out the health budget, got {outcome:?}"
+        );
+    }
+
+    /// One "not running" answer may be a docker CLI hiccup; a probe that
+    /// recovers on the next tick must not tear down the start.
+    #[tokio::test]
+    async fn liveness_probe_survives_one_false_then_true() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_millis(10),
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { n % 2 == 1 } // false, true, false, true, ...
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::TimedOut(_)),
+            "isolated misses must not report ContainerGone, got {outcome:?}"
+        );
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+    }
+
+    /// Two consecutive "not running" answers mean the container really exited.
+    #[tokio::test]
+    async fn liveness_probe_fails_after_two_consecutive_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let outcome = wait_for_health_or_liveness(
+            port,
+            std::time::Duration::from_secs(300),
+            std::time::Duration::from_millis(10),
+            || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { n == 0 } // true, then false forever
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(outcome, HealthWait::ContainerGone),
+            "expected ContainerGone, got {outcome:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A probe that never returns (wedged dockerd) must not stall the wait
+    /// past its health timeout.
+    #[tokio::test]
+    async fn liveness_probe_hang_does_not_defeat_health_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_health_or_liveness(
+                port,
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(50),
+                std::future::pending::<bool>,
+            ),
+        )
+        .await
+        .expect("a hung liveness probe must not hang the health wait");
+
+        assert!(
+            matches!(outcome, HealthWait::TimedOut(_)),
+            "expected TimedOut, got {outcome:?}"
+        );
+    }
+
+    /// And a healthy endpoint still wins while the probe passes.
+    #[tokio::test]
+    async fn liveness_probe_reports_healthy() {
+        use crate::test_utils::MockLlamaServer;
+
+        let mock = MockLlamaServer::start().await;
+        let outcome = wait_for_health_or_liveness(
+            mock.port(),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+            || async { true },
+        )
+        .await;
+        mock.shutdown().await;
+
+        assert!(matches!(outcome, HealthWait::Healthy), "got {outcome:?}");
     }
 }
