@@ -4,14 +4,14 @@
 
 ```bash
 make test                 # canonical command — runs cargo test --workspace
-cargo test --workspace    # equivalent; 457 tests, no GPU required
+cargo test --workspace    # equivalent; 552 tests, no GPU required
 ```
 
 All tests use mock backends and temp directories — they never touch your real config or running daemon.
 
-Breakdown: 232 engine, 116 daemon, 59 CLI, 50 core. The CLI figure includes 28
+Breakdown: 292 engine, 134 daemon, 65 core, 61 CLI. The CLI figure includes 28
 integration tests in `crates/rookery-cli/tests/exit_codes.rs`, which spawn the
-built binary and assert its exit codes; the rest are in-module unit tests.
+built binary and assert its exit codes; the other 33 are in-module unit tests.
 
 A handful of tests are gated behind `ROOKERY_INTEGRATION=1` and are skipped by
 default — the vLLM lifecycle tests in `crates/rookery-engine/src/backend.rs`

@@ -69,7 +69,7 @@ rookery models hardware           # show hardware profile
 ### Releases
 
 ```bash
-rookery releases              # upstream release status (llama.cpp)
+rookery releases              # upstream release status for the running backend (llama.cpp, SGLang or vLLM)
 rookery releases --json       # JSON output for scripting
 ```
 

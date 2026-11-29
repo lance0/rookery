@@ -1,6 +1,6 @@
 # The daemon validates this file at boot and exits 1 if it is invalid — a bad
 # config refuses to start rather than starting degraded. Check it first with
-# `rookery config-validate`. Rules: every model needs source = "hf" or "local",
+# `rookery config`. Rules: every model needs source = "hf" or "local",
 # "local" needs `path`, "hf" needs `repo`, and an "hf" model on a llama-server
 # profile also needs `file`. See docs/configuration.md.
 
@@ -16,7 +16,8 @@ idle_timeout = 1800  # seconds; 0 disables auto-sleep
 # Extra directories to scan for GGUF models (in addition to HF cache)
 # model_dirs = ["/mnt/models", "/home/user/gguf-collection"]
 
-# Upstream release monitoring (checks ggml-org/llama.cpp releases only)
+# Upstream release monitoring (checks the running backend's upstream: llama.cpp,
+# SGLang or vLLM releases; command profiles have none)
 release_check_interval = 1800  # seconds; 0 disables
 # github_token = "ghp_..."    # optional, for higher GitHub API rate limits
 
@@ -210,7 +211,9 @@ data_dir = "/path/to/agent/data"
 # kv_cache_dtype = "fp8_e4m3"
 # attention_backend = "flashinfer"   # trtllm_mha is SM100-only
 # chunked_prefill_size = 1024
-# cuda_graph_max_bs = 1
+# Don't set cuda_graph_max_bs on SGLang v0.5.23+: rookery passes it as
+# --cuda-graph-max-bs, which that version removed. Pass the decode width with
+# extra_args = ["--cuda-graph-max-bs-decode", "1"] instead.
 # cuda_graph_backend_prefill = "disabled"
 # max_running_requests = 1
 # reasoning_parser = "qwen3"
@@ -234,3 +237,16 @@ data_dir = "/path/to/agent/data"
 # workdir = "/opt/myserver"                    # optional
 # health_path = "/health"                      # default
 # startup_timeout_secs = 300                   # default; raise for slow loads
+#
+# Worked example: ingine, a CUDA OpenAI-compatible server for one RTX 5090.
+# Its default port is 8003. The profile's env sets PORT for this process and
+# overrides ~/.config/ingine/env, so the profile's port wins.
+# See docs/configuration.md#worked-example-ingine.
+#
+# [profiles.inkling]
+# port = 8081
+#
+# [profiles.inkling.command]
+# argv = ["/opt/ingine/scripts/ingine", "serve"]
+# env = { HOST = "127.0.0.1", PORT = "8081" }
+# workdir = "/opt/ingine"

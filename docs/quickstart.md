@@ -105,7 +105,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now rookery
 ```
 
-This installs `rookeryd` and `rookery` to `/usr/local/bin`, generates a systemd unit, and starts the daemon. Customize with:
+This installs `rookeryd` and `rookery` to `/usr/local/bin` and generates a systemd unit. The daemon starts with the `enable --now` step above. Customize with:
 
 ```bash
 sudo make install PREFIX=/opt/rookery SERVICE_USER=myuser HF_HOME=/mnt/models

@@ -49,7 +49,7 @@ See [Installation](#installation) below for setup instructions.
 
 ## Features
 
-- **Multi-backend** — manage llama-server (GGUF), SGLang (NVFP4/FP8, speculative decoding, Docker) and vLLM (safetensors, AWQ, GPTQ, NVFP4) from the same config, plus any other OpenAI-compatible server run as a plain command. `rookery swap` crosses engines: it stops a local process and starts a container, or the reverse, on the same port
+- **Multi-backend** — manage llama-server (GGUF), SGLang (NVFP4/FP8, speculative decoding, Docker) and vLLM (safetensors, AWQ, GPTQ, NVFP4) from the same config, plus any other OpenAI-compatible server run as a plain command (worked example: [ingine](docs/configuration.md#worked-example-ingine)). `rookery swap` crosses engines: it stops a local process and starts a container, or the reverse, on the same port
 - **Hot-swap** — `rookery swap <profile>` stops the running backend and brings up another one, draining in-flight requests first. The daemon, its agents, and your open dashboard all stay up
 - **Config reload** — `rookery reload` re-reads `config.toml` in place, so adding a profile or repointing a model costs neither a daemon restart nor a model reload: the running backend and the running agents are left untouched. A config that fails to parse or validate is rejected and the daemon keeps the old one
 - **Live dashboard** — Leptos WASM frontend with 7 tabs: Overview, Settings, Agents, Chat, Bench, Logs, Models
@@ -57,7 +57,7 @@ See [Installation](#installation) below for setup instructions.
 - **Agent management** — spawn, stop, update, and watchdog external processes like [Hermes](https://github.com/NousResearch/hermes-agent) (multi-platform AI agent with tool calling, web browsing, vision, and voice), coding assistants, or any service that depends on inference
 - **Agent data safety** — a read-only `PRAGMA quick_check` sweep flags corrupt agent SQLite databases before you find out the hard way, and an update or a swap bounce takes a `VACUUM INTO` snapshot first (3 generations kept under `db-backups/`)
 - **Model discovery** — search HuggingFace, browse quants, VRAM-aware recommendations, one-click download
-- **Upstream release monitor** — background polling of llama.cpp releases with version comparison, dashboard banner, and `rookery releases` CLI
+- **Upstream release monitor** — background polling of the running backend's releases (llama.cpp, SGLang or vLLM) with version comparison, dashboard banner, and `rookery releases` CLI
 - **Auto-sleep** — unloads the model after idle timeout, wakes transparently on next request
 - **Inference canary** — periodic health checks detect CUDA zombies and auto-restart
 - **Prometheus metrics** — `/metrics` endpoint for GPU, server, agent, and canary telemetry
@@ -70,7 +70,7 @@ See [Installation](#installation) below for setup instructions.
 | Feature | rookery | llama-swap | GPUStack | LocalAI |
 |---------|---------|------------|----------|---------|
 | Hot-swap profiles | Yes | Yes | No | No |
-| Multi-backend (llama.cpp + SGLang + vLLM) | Yes | No | Partial | Yes |
+| Multi-backend (llama.cpp + SGLang + vLLM + command) | Yes | No | Partial | Yes |
 | Live dashboard | Yes (WASM) | No | Yes | No |
 | Agent lifecycle management | Yes | No | No | No |
 | Model browser + download | Yes | No | Yes | Yes |
@@ -262,7 +262,7 @@ rookery models quants <repo> # list quants with VRAM fit
 rookery models pull <repo>  # download best-fit quant
 rookery models list         # locally cached models
 rookery models hardware     # GPU/CPU/RAM profile
-rookery releases            # upstream release status (llama.cpp)
+rookery releases            # upstream release status (running backend)
 rookery config              # validate config
 rookery reload              # re-read config.toml without restarting the daemon
 rookery auth generate       # generate a random API key
@@ -298,7 +298,7 @@ The daemon exposes a REST API. When `api_key` is configured, all `/api/*` data r
 | `/api/config` | GET | Full config (secrets redacted) |
 | `/api/config/profile/{name}` | PUT | Update profile sampling params |
 | `/api/reload` | POST | Re-read config from disk; backend and agents untouched, invalid config rejected |
-| `/api/releases` | GET | Upstream release status (llama.cpp) |
+| `/api/releases` | GET | Upstream release status (running backend) |
 | `/api/model-info` | GET | Model ID, context window |
 | `/api/server-stats` | GET | Slot status, request count |
 | `/api/hardware` | GET | Hardware profile (GPU, CPU, RAM) |

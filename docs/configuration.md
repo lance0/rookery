@@ -30,6 +30,7 @@ The rules enforced:
 | vLLM `gpu_memory_utilization` must be in `(0.0, 1.0]` | reports the offending value |
 | `default_profile` must name a defined profile | profile not found |
 | `llama_server` binary path must be set and exist — **only if** at least one llama-server profile is defined | path required / binary not found |
+| `[profiles.<name>.llama_server] command_prefix`, when set, must start with an absolute path to an existing file | reports the offending value |
 
 The `file` requirement is llama-server-only on purpose: vLLM takes the bare repo
 and has no GGUF file to name.
@@ -46,8 +47,8 @@ Check `journalctl -u rookery -n 20` for the `invalid config:` line.
 Check a config before restarting anything:
 
 ```bash
-rookery config-validate          # "config OK: <path>", or the error on stderr + exit 1
-rookery config-validate --json   # {"valid": true, "path": ...} / {"valid": false, "error": ...}
+rookery config                   # "config OK: <path>", or the error on stderr + exit 1
+rookery config --json            # {"valid": true, "path": ...} / {"valid": false, "error": ...}
 ```
 
 `POST /api/reload` validates the candidate config the same way and rejects it
@@ -83,7 +84,7 @@ release_check_interval = 1800             # seconds between upstream release che
   ```
   # Caddy (automatic HTTPS)
   rookery.local {
-      reverse_proxy localhost:3131
+      reverse_proxy localhost:3000   # your `listen` address
   }
   ```
 
@@ -91,7 +92,7 @@ release_check_interval = 1800             # seconds between upstream release che
 
 `model_dirs` adds custom directories to the model scanner. Rookery always scans the HuggingFace hub cache and llama.cpp cache automatically — use `model_dirs` for models stored outside those standard locations.
 
-`release_check_interval` controls how often the daemon polls GitHub for new llama.cpp releases. Default is 1800 seconds (30 minutes). Set to 0 to disable. Uses ETag caching to avoid counting against GitHub's rate limit when nothing has changed.
+`release_check_interval` controls how often the daemon polls GitHub for new releases of the running backend's upstream (llama.cpp, SGLang or vLLM). Default is 1800 seconds (30 minutes). Set to 0 to disable. Uses ETag caching to avoid counting against GitHub's rate limit when nothing has changed.
 
 The repo polled follows the **running backend** — `ggml-org/llama.cpp`,
 `sgl-project/sglang`, or `vllm-project/vllm`. When nothing is running it falls back
@@ -299,7 +300,6 @@ mamba_radix_cache_strategy = "extra_buffer_lazy"
 kv_cache_dtype = "fp8_e4m3"
 attention_backend = "flashinfer"
 chunked_prefill_size = 1024
-cuda_graph_max_bs = 1
 cuda_graph_backend_prefill = "disabled"
 max_running_requests = 1
 reasoning_parser = "qwen3"
@@ -308,6 +308,21 @@ language_model_only = true   # drop the vision tower, hand the memory to KV
 enable_metrics = true        # default; the dashboard scrapes /metrics
 hf_cache = "/path/to/hf/cache"   # optional; defaults to $HF_HOME, else ~/.cache/huggingface
 ```
+
+This example leaves `cuda_graph_max_bs` unset. The key passes `--cuda-graph-max-bs`, which
+SGLang v0.5.23 removed; on that image it fails at startup with an "ambiguous
+option" error, because the flag was split into `--cuda-graph-max-bs-decode` and
+`--cuda-graph-max-bs-prefill`. On v0.5.23 and later, leave the key unset and
+pass the decode width through `extra_args` instead:
+
+```toml
+[profiles.qwen38_sglang.sglang]
+extra_args = ["--cuda-graph-max-bs-decode", "1"]
+```
+
+Three more keys are accepted: `shm_size` (default `"16g"`, the container's
+`/dev/shm`), `trust_remote_code` (default `true`, passes `--trust-remote-code`),
+and `extra_args` (appended verbatim to the SGLang command line).
 
 ### Settings that are not obvious
 
@@ -402,6 +417,44 @@ requests run longer than the canary's 10 s timeout. Only command profiles read
 
 Release tracking does not apply: a command profile has no upstream release
 feed, so `rookery releases` reports no release data while one is active.
+
+### Worked example: ingine
+
+[ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) is a
+custom CUDA OpenAI-compatible server for a single RTX 5090 (Apache-2.0). It
+installs into its own folder and is launched through its wrapper,
+`<install dir>/scripts/ingine serve`. The wrapper reads `~/.config/ingine/env`
+and environment variables (`HOST`, `PORT`, `INGINE_MODEL_DIR`, `INGINE_CTX`,
+`INGINE_EXTRA_ARGS`), then `exec`s the `ingine-serve` binary, so rookery tracks
+the real server process rather than a shell.
+
+```toml
+[profiles.inkling]
+port = 8081
+
+[profiles.inkling.command]
+argv = ["/opt/ingine/scripts/ingine", "serve"]
+env = { HOST = "127.0.0.1", PORT = "8081" }
+workdir = "/opt/ingine"
+```
+
+Ingine's default port is 8003. The profile's `env` sets `PORT` for this process,
+and environment variables override `~/.config/ingine/env`, so the profile's port
+wins. A `PORT` in that file only affects ingine when you run it by hand.
+
+Ingine loads its weights before it answers `/health`, so the default
+`health_path` works, and the default 300 s `startup_timeout_secs` is ample. Its
+`/health` body looks like this:
+
+```json
+{"status":"ok","model":"<id>","waiting":0,"running":false,"max_queue":4}
+```
+
+`running` is a boolean and `waiting` a count, which is the shape the canary's
+busy check reads, so a busy ingine is not restarted mid-generation. Ingine runs
+one request at a time, queues up to 4 more, and returns 503 beyond that. It
+serves `/v1/chat/completions` and `/v1/models`, and answers with its own model id
+whatever model name the request sends.
 
 ## Agents
 

@@ -40,6 +40,8 @@ LlamaServerBackend          VllmBackend
 └── stderr capture          └── docker logs capture
 ```
 
+`CommandBackend` runs a user-supplied argv under the same `ProcessManager` that llama-server uses. `SglangBackend` runs a `docker run` container and, like vLLM, tracks it by container ID.
+
 The daemon holds `Box<dyn InferenceBackend>` — all routes, canary, and swap logic call trait methods without knowing which backend is active. Swapping between backends (e.g., llama-server → vLLM) creates a new backend instance.
 
 ### State Persistence
@@ -51,7 +53,7 @@ on Linux `~/.local/state/rookery/state.json` and `~/.local/state/rookery/agents.
 directory, so a power loss cannot leave a truncated file where valid state was.
 On daemon restart, state is reconciled:
 
-1. Check if persisted PIDs/containers are still alive (not zombies — reads `/proc/pid/stat`, or `docker ps`)
+1. Check if persisted PIDs/containers are still alive (not zombies — reads `/proc/pid/stat`, or `docker ps`). A PID also has to match the process start time recorded at spawn (field 22 of `/proc/pid/stat`), so a recycled PID is never adopted or signaled
 2. Adopt running processes or mark as stopped
 3. Run inference canary on adopted servers (not just health check)
 4. Bounce adopted agents for fresh connections
@@ -81,7 +83,9 @@ All config and state writes use write-to-tempfile + rename pattern to prevent co
 
 ### Operation Mutex
 
-Start, stop, and swap operations acquire an `op_lock` mutex to prevent concurrent state mutations. The inference canary also acquires this lock before restarting the server.
+Start, stop, sleep, wake, and swap acquire an `op_lock` mutex to prevent concurrent state mutations, and so does agent update. Reload waits at most 5 s for it and returns 409 rather than blocking. The inference canary also acquires this lock before restarting the server.
+
+Lifecycle handlers run to completion even if the client disconnects: a dropped connection loses only the response, and the operation still finishes and records its state.
 
 ## Key Patterns
 
