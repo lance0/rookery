@@ -3744,6 +3744,7 @@ mod tests {
                 backend_type: BackendType::Vllm,
                 command_line: vec!["mock-server".into()],
                 exe_path: None,
+                start_ticks: None,
             };
             let backend = MockBackend::running_with(running_info);
             let (_dir, state) = build_test_app_state(Some(Box::new(backend)));
