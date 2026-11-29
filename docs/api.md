@@ -21,7 +21,7 @@ When `api_key` is configured in `config.toml`, all API endpoints require `Author
 | `/api/sleep` | POST | Put the running server into `sleeping` state |
 | `/api/wake` | POST | Wake the sleeping server using its last profile |
 | `/api/swap` | POST | Hot-swap profile `{"profile": "name"}` |
-| `/api/profiles` | GET | List available profiles |
+| `/api/profiles` | GET | List available profiles, default first, then by name |
 | `/api/bench` | GET | Run PP + gen speed benchmark |
 
 ### Start, wake and swap status codes

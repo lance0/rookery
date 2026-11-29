@@ -636,9 +636,13 @@ pub async fn post_swap(
 
 pub async fn get_profiles(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let config = state.config.read().await;
-    let profiles: Vec<serde_json::Value> = config
-        .profiles
-        .iter()
+    // Profiles live in a HashMap, so sort for a stable order across loads:
+    // the default first, then by name. The dashboard and `rookery profiles`
+    // both render in this order.
+    let mut sorted: Vec<_> = config.profiles.iter().collect();
+    sorted.sort_by_key(|(name, _)| (**name != config.default_profile, *name));
+    let profiles: Vec<serde_json::Value> = sorted
+        .into_iter()
         .map(|(name, p)| {
             let is_default = name == &config.default_profile;
             let model = config.models.get(&p.model);
@@ -3667,6 +3671,41 @@ mod tests {
                 .find(|p| p["name"] == "test")
                 .expect("should have 'test' profile");
             assert_eq!(test_profile["backend"], "llama-server");
+        }
+
+        // GET /api/profiles is ordered: default first, then by name. The
+        // profiles come from a HashMap, so an unsorted response changes order
+        // between loads.
+        #[tokio::test]
+        async fn test_route_profiles_default_first_then_by_name() {
+            let (_dir, state) = build_test_app_state(None);
+            {
+                let mut config = state.config.write().await;
+                let base = config.profiles["test"].clone();
+                for name in ["zeta", "alpha", "mid", "beta"] {
+                    config.profiles.insert(name.into(), base.clone());
+                }
+                config.default_profile = "mid".into();
+            }
+            let app = test_router(state);
+
+            let req = Request::builder()
+                .uri("/api/profiles")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let names: Vec<&str> = json["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["mid", "alpha", "beta", "test", "zeta"]);
+            assert_eq!(json["profiles"][0]["default"], true);
         }
 
         // --- 5. GET /api/config → 200 with redacted agent env vars ---
