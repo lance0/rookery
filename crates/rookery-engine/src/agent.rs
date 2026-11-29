@@ -376,6 +376,13 @@ impl AgentManager {
     pub async fn start(&self, name: &str, config: &AgentConfig) -> Result<AgentInfo, AgentError> {
         let mut agents = self.agents.lock().await;
 
+        // Checked under the map lock: `stop_all` snapshots the names under the
+        // same lock after setting the flag, so a child spawned here is either
+        // refused or in that snapshot — never missed by shutdown.
+        if self.is_shutting_down() {
+            return Err(AgentError::ShuttingDown(name.to_string()));
+        }
+
         // Check if already running
         if let Some(agent) = agents.get_mut(name) {
             if agent_is_alive(agent) {
@@ -568,30 +575,68 @@ impl AgentManager {
         reset_crash_count: bool,
         backup: bool,
     ) -> Result<(), AgentError> {
-        let mut agents = self.agents.lock().await;
+        // Phase 1 — under the map lock: mark the stop intentional, capture what
+        // the wait needs, and take the owned `Child` out of the map.
+        //
+        // Taking the child out is what lets `stop_all` run stops concurrently:
+        // this function used to hold `agents` across `child.wait()`, so every
+        // stop waited out the previous agent's SIGTERM grace period in series.
+        // `agent_is_alive` falls back to /proc for a missing child, and the PID
+        // is unchanged, so read paths still see the process while it drains.
+        let (child, pid, stop_timeout, backup_root, already_stopping) = {
+            let mut agents = self.agents.lock().await;
 
-        let agent = agents
-            .get_mut(name)
-            .ok_or_else(|| AgentError::NotFound(name.to_string()))?;
+            let agent = agents
+                .get_mut(name)
+                .ok_or_else(|| AgentError::NotFound(name.to_string()))?;
 
-        // Mark as intentional so watchdog doesn't restart it
-        agent.intentional_stop = true;
+            // An earlier stop already took the child (or is draining an adopted
+            // PID). Signalling by PID from here could land after that stop has
+            // reaped the process and its PID has been reused.
+            let already_stopping = agent.intentional_stop && agent.child.is_none();
 
-        let backup_root = if backup {
-            agent.backup_root.clone()
-        } else {
-            None
+            // Mark as intentional so watchdog doesn't restart it
+            agent.intentional_stop = true;
+
+            let backup_root = if backup {
+                agent.backup_root.clone()
+            } else {
+                None
+            };
+            let pid = agent.info.pid;
+            let stop_timeout = std::time::Duration::from_secs(agent.stop_timeout_secs);
+            tracing::info!(
+                agent = name,
+                pid,
+                timeout_secs = agent.stop_timeout_secs,
+                "stopping agent"
+            );
+
+            // `None` means an adopted agent, or a stop already in flight.
+            (
+                agent.child.take(),
+                pid,
+                stop_timeout,
+                backup_root,
+                already_stopping,
+            )
         };
-        let pid = agent.info.pid;
-        let stop_timeout = std::time::Duration::from_secs(agent.stop_timeout_secs);
-        tracing::info!(
-            agent = name,
-            pid,
-            timeout_secs = agent.stop_timeout_secs,
-            "stopping agent"
-        );
 
-        if let Some(ref mut child) = agent.child {
+        // Wait for the in-flight stop to drop the entry instead of signalling.
+        // If it never does (its future was cancelled), fall through to the
+        // by-PID path so the process is still stopped.
+        let in_flight_finished = already_stopping
+            && tokio::time::timeout(stop_timeout + std::time::Duration::from_secs(5), async {
+                while self.agents.lock().await.get(name).map(|a| a.info.pid) == Some(pid) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .is_ok();
+
+        if in_flight_finished {
+            tracing::info!(agent = name, pid, "agent stopped by a concurrent stop");
+        } else if let Some(mut child) = child {
             // Owned child — SIGTERM then wait
             if let Some(cpid) = child.id() {
                 let _ = nix::sys::signal::kill(
@@ -617,7 +662,7 @@ impl AgentManager {
                     tracing::error!(
                         agent = name,
                         pid,
-                        timeout_secs = agent.stop_timeout_secs,
+                        timeout_secs = stop_timeout.as_secs(),
                         "AGENT DID NOT EXIT WITHIN GRACE PERIOD — sending SIGKILL. \
                          If this agent writes a database, data loss is possible; \
                          raise stop_timeout_secs for it."
@@ -639,7 +684,7 @@ impl AgentManager {
             // but not yet been reaped is a zombie, and /proc/<pid> still exists for it.
             // Testing existence therefore waited out the whole grace period and then
             // SIGKILLed a process that was already dead.
-            for _ in 0..(agent.stop_timeout_secs * 2) {
+            for _ in 0..(stop_timeout.as_secs() * 2) {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if !is_pid_alive(pid) {
                     break;
@@ -650,7 +695,7 @@ impl AgentManager {
                 tracing::error!(
                     agent = name,
                     pid,
-                    timeout_secs = agent.stop_timeout_secs,
+                    timeout_secs = stop_timeout.as_secs(),
                     "ADOPTED AGENT DID NOT EXIT WITHIN GRACE PERIOD — sending SIGKILL. \
                      If this agent writes a database, data loss is possible; \
                      raise stop_timeout_secs for it."
@@ -662,12 +707,16 @@ impl AgentManager {
             }
         }
 
-        agents.remove(name);
-        self.persist_state(&agents);
-        // Released before the backup: `VACUUM INTO` of a 385 MB database takes
-        // seconds, and holding this would stall every /status and /health read
-        // for the duration.
-        drop(agents);
+        // Phase 2 — drop the entry, but only if it is still the one we stopped.
+        // A concurrent `start` can install a fresh agent between the phases;
+        // removing that entry would orphan the process it just spawned.
+        {
+            let mut agents = self.agents.lock().await;
+            if agents.get(name).map(|a| a.info.pid) == Some(pid) {
+                agents.remove(name);
+                self.persist_state(&agents);
+            }
+        }
 
         // Only a user-initiated stop clears the backoff. Automated paths must not,
         // or an agent that fails on every start restarts forever at a fixed rate.
@@ -733,14 +782,21 @@ impl AgentManager {
             agents.keys().cloned().collect()
         };
 
-        for name in names {
-            // No backup: this is daemon shutdown, nothing is about to mutate the
-            // databases, and a copy per agent would add minutes to `systemctl
-            // stop rookery` for no recovery value.
+        // Stop concurrently. Each stop spends its own SIGTERM grace period
+        // waiting for one agent; running them in series multiplied
+        // `systemctl stop rookery` by the agent count. Ordering does not matter
+        // during shutdown: the flag above has already stopped the watchdog, and
+        // each stop owns its own entry.
+        //
+        // No backup: this is daemon shutdown, nothing is about to mutate the
+        // databases, and a copy per agent would add minutes to `systemctl
+        // stop rookery` for no recovery value.
+        let stops = names.into_iter().map(|name| async move {
             if let Err(e) = self.stop_inner(&name, true, false).await {
                 tracing::warn!(agent = %name, error = %e, "failed to stop agent");
             }
-        }
+        });
+        futures_util::future::join_all(stops).await;
     }
 
     pub async fn list(&self) -> Vec<AgentInfo> {
@@ -1298,6 +1354,9 @@ pub enum AgentError {
 
     #[error("failed to spawn agent '{name}': {error}")]
     SpawnFailed { name: String, error: String },
+
+    #[error("not starting agent '{0}': daemon is shutting down")]
+    ShuttingDown(String),
 }
 
 #[cfg(test)]
@@ -2099,6 +2158,122 @@ name = "test-agent"
         )
         .await;
         assert!(all_dead, "all processes should be dead after stop_all");
+    }
+
+    /// `stop_all` must stop agents in parallel, not one grace period at a time.
+    ///
+    /// Each agent's SIGTERM trap waits for the *other* agent's signal marker
+    /// before exiting. A serial implementation never delivers the second SIGTERM
+    /// while the first is waiting, so the first never writes its `done` marker.
+    /// Concurrency is asserted structurally — both markers exist — rather than by
+    /// wall-clock time.
+    #[tokio::test]
+    async fn test_stop_all_stops_agents_concurrently() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let (_adir, manager) = test_manager(log_buffer);
+        let dir = tempfile::tempdir().unwrap();
+
+        let script = |name: &str, other: &str| {
+            format!(
+                "trap 'touch {d}/{name}.sig; n=0; \
+                 while [ $n -lt 100 ] && [ ! -e {d}/{other}.sig ]; do sleep 0.05; n=$((n+1)); done; \
+                 [ -e {d}/{other}.sig ] && touch {d}/{name}.done; exit 0' TERM; \
+                 touch {d}/{name}.ready; \
+                 while :; do sleep 0.05; done",
+                d = dir.path().display(),
+                name = name,
+                other = other,
+            )
+        };
+
+        let mut config_a = config_for("sh");
+        config_a.args = vec!["-c".into(), script("a", "b")];
+        config_a.stop_timeout_secs = 10;
+        let mut config_b = config_for("sh");
+        config_b.args = vec!["-c".into(), script("b", "a")];
+        config_b.stop_timeout_secs = 10;
+
+        manager.start("a", &config_a).await.unwrap();
+        manager.start("b", &config_b).await.unwrap();
+
+        // Wait until both traps are installed: a SIGTERM that lands before the
+        // trap is set kills the shell outright and fails the test for an
+        // unrelated reason.
+        for name in ["a", "b"] {
+            let ready = dir.path().join(format!("{name}.ready"));
+            let installed = poll_until(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(20),
+                || ready.exists(),
+            )
+            .await;
+            assert!(installed, "agent {name} never installed its SIGTERM trap");
+        }
+
+        manager.stop_all().await;
+
+        for name in ["a", "b"] {
+            assert!(
+                dir.path().join(format!("{name}.done")).exists(),
+                "agent {name} never saw the other agent's SIGTERM — stops ran in series"
+            );
+        }
+        assert!(!manager.is_running("a").await);
+        assert!(!manager.is_running("b").await);
+    }
+
+    #[tokio::test]
+    async fn test_start_refused_after_shutdown_begins() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let (_adir, manager) = test_manager(log_buffer);
+        manager.begin_shutdown();
+        let result = manager.start("a", &config_for("sleep")).await;
+        assert!(matches!(result, Err(AgentError::ShuttingDown(_))));
+        assert!(!manager.is_running("a").await);
+    }
+
+    /// A second stop while the first is still draining must not signal by PID:
+    /// the first stop may reap the child and the PID be reused before it acts.
+    #[tokio::test]
+    async fn test_concurrent_stop_does_not_resignal() {
+        let log_buffer = Arc::new(LogBuffer::new(100));
+        let (_adir, manager) = test_manager(log_buffer);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Records every SIGTERM and ignores it, so the first stop waits out its
+        // grace period and the second one overlaps it.
+        let mut config = config_for("sh");
+        config.args = vec![
+            "-c".into(),
+            format!(
+                "trap 'echo x >> {d}/sig' TERM; touch {d}/ready; while :; do sleep 0.05; done",
+                d = dir.path().display()
+            ),
+        ];
+        config.stop_timeout_secs = 1;
+        manager.start("a", &config).await.unwrap();
+        let ready = dir.path().join("ready");
+        assert!(
+            poll_until(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(20),
+                || ready.exists(),
+            )
+            .await,
+            "agent never installed its SIGTERM trap"
+        );
+
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            manager.stop("a").await
+        };
+        let (first, second) = tokio::join!(manager.stop("a"), second);
+        first.unwrap();
+        second.unwrap();
+
+        let sigs = std::fs::read_to_string(dir.path().join("sig")).unwrap_or_default();
+        assert_eq!(sigs.lines().count(), 1, "the second stop re-sent SIGTERM");
+        assert!(!manager.is_running("a").await);
     }
 
     #[tokio::test]

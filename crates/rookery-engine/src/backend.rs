@@ -353,7 +353,7 @@ impl InferenceBackend for LlamaServerBackend {
 ///
 /// Do NOT "unify" these: raising the llama-server timeout lengthens the
 /// worst-case `op_lock` hold during a swap, which already runs against
-/// `TimeoutStopSec=45` (LAN-1074).
+/// `TimeoutStopSec=90` (LAN-1074).
 const VLLM_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Manages a vLLM inference backend via Docker Compose.
