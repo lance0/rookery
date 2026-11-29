@@ -1306,6 +1306,7 @@ mod tests {
             backend_type: BackendType::LlamaServer,
             command_line: vec!["mock-server".into()],
             exe_path: None,
+            start_ticks: None,
         };
         let (_dir, state) = crate::test_utils::build_test_app_state(Some(Box::new(
             crate::test_utils::MockBackend::running_with(info),
