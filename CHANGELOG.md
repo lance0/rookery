@@ -8,6 +8,159 @@
 
 
 
+## 0.1.15
+
+### Added
+
+- **A profile can run llama-server through a wrapper with `command_prefix`.**
+  The global `llama_server` path meant a wrapper had to wrap every profile. A
+  `[profiles.<name>.llama_server]` sub-table can now set
+  `command_prefix = ["/usr/local/bin/wrapper", "--flag"]`, and that profile
+  runs `wrapper --flag llama-server args...`. An empty or absent prefix gives
+  the same command line as before. `rookery config` and daemon startup reject a
+  prefix whose first element is not an absolute path to an existing file, since
+  the daemon runs under systemd with a minimal `PATH`. Rookery signals only the
+  PID it spawned, so a wrapper that keeps llama-server as a child must forward
+  `SIGTERM` to it (#34).
+- **A generic `command` backend runs any OpenAI-compatible server as a
+  supervised local process.** A `[profiles.<name>.command]` sub-table takes
+  `argv`, `env`, `workdir`, `health_path` (default `/health`) and
+  `startup_timeout_secs` (default 300). Swap, the inference canary, idle sleep,
+  logs and status work the same way they do for llama-server. `argv[0]` must be
+  an absolute path to an existing file. Readiness polls `health_path`; a process
+  that exits before it is healthy fails the start immediately, and one that
+  times out is stopped. Release tracking skips command profiles, which have no
+  release feed (#35).
+- **The installer verifies release archives before extracting them.**
+  `install.sh` used to pipe `curl` straight into `tar`, and the published
+  `SHA256SUMS` was never checked. It now downloads the archive and
+  `SHA256SUMS`, verifies the target's line, and fails on a mismatch or a missing
+  line. It also renders `rookery.service` into the config directory with its
+  placeholders filled in. The unit it pointed at before was a template inside a
+  temp directory that the script deleted on exit (#43).
+
+### Changed
+
+- **`TimeoutStopSec` in the systemd unit is 90 seconds, up from 45.** Shutdown
+  waits for the backend mutex, then stops the server with a graceful period and
+  a `SIGKILL` fallback. At 45 seconds systemd could kill the daemon before the
+  stop ran. Shutdown cleanup has its own 85 second budget so it finishes first
+  (#39).
+- **A profile with more than one backend sub-table fails validation.** At most
+  one of `llama_server`, `sglang`, `vllm` or `command` may be present. The old
+  check caught only `llama_server` together with `vllm` (#35).
+- **`model` is optional on a command profile.** A command profile does not need
+  a `[models.*]` entry, and can name one to get the VRAM capacity gate. The
+  canary, bench and chat proxy read the served model id from `/v1/models`.
+  Every other backend still requires `model` (#35).
+- **`rookery stop` sent during a long start waits for the start to finish, then
+  stops it.** Lifecycle requests now run to completion even when the client
+  disconnects, so interrupting the CLI no longer abandons a start halfway
+  (#46).
+- **The dashboard disables the card of the profile that is running.** Clicking
+  it used to drain, stop, reload and bounce agents for no change. A sleeping,
+  failed or starting profile's card stays clickable. A same-profile
+  `rookery swap` still restarts the server, since `rookery reload` followed by
+  a swap is how config edits take effect (#40).
+- **The SGLang container no longer runs with `--rm`.** Docker removed a dead
+  container the moment it exited, taking its logs with it. A container that dies
+  on its own now stays in `exited` state with its logs until the next start
+  removes it.
+
+### Fixed
+
+- **The inference canary's busy guard works on SGLang.** The guard that stops
+  the canary restarting a merely busy server read llama-server's `/slots`
+  endpoint. SGLang answers that with a 404, which read as "not busy", so a long
+  request in flight could get a healthy server restarted mid-generation. It now
+  falls back to SGLang's `num_running_reqs` and `num_queue_reqs` gauges on
+  `/metrics`, and on command profiles to the health path's `running` and
+  `waiting` fields. When no endpoint gives an answer it still reports not busy,
+  so a wedged server is still restarted.
+- **Adoption and signalling check the process start time, not only the PID.**
+  The start time from `/proc/<pid>/stat` is now recorded with a running server.
+  A recycled PID is no longer reported running and is never sent `SIGTERM` or
+  `SIGKILL`. The executable path is re-read once the server is ready, so a
+  `command_prefix` wrapper that `exec`s llama-server is no longer recorded as
+  the wrapper and dropped on the next daemon restart (#36).
+- **A wrapper's llama-server child is not killed as an orphan.** The startup
+  orphan sweep now skips a llama-server whose ancestor is the tracked PID (#34).
+- **Live vLLM and SGLang containers are adopted after a daemon restart.**
+  Reconcile checked liveness on a freshly built backend that had no container
+  identity yet, so it always marked the state `Stopped`. The container kept
+  serving and holding VRAM while `rookery stop` did nothing (#37).
+- **Container start and stop failures no longer orphan or forget a
+  container.** SGLang waits while `docker run` is still pulling an image instead
+  of giving up after 15 seconds. Health waits notice a container that exited
+  and fail fast with its last log lines. A failed removal keeps the container's
+  identity so `stop()` can retry, and `rookery stop` cleans up after a failed
+  start (#38).
+- **Daemon startup and shutdown clean up their children.** Signal handlers are
+  registered first and the listener is bound before any child starts, so a
+  `SIGTERM` during auto-start stops the backend and a port collision exits
+  before spawning anything. Shutdown has a bounded total budget, agents stop
+  concurrently, and `Stopped` is persisted only after a backend stop succeeds
+  (#39).
+- **`rookery start` uses the target profile's backend.** It used whichever
+  backend was resident, so a vLLM or SGLang profile could be started through the
+  llama-server backend. A resident backend of a different engine is stopped
+  first, and if that stop fails the start fails (#40).
+- **Model pulls are atomic, verified and path-safe.** Each attempt writes its
+  own temp file, `fsync`s it, checks its size against the listing and
+  `Content-Length`, then renames it. Concurrent pulls of the same file are
+  single-flighted, partials are swept at startup, a free-space precheck returns
+  HTTP 507, a remote path with `..` or an absolute path is rejected, and a
+  sharded quant counts as downloaded only once every shard is present (#41).
+- **Agent database backups are kept when a run copies nothing.** A generation
+  where every copy failed used to count toward retention and delete the oldest
+  good backup. Pruning now runs only after a successful copy and counts only
+  generations with a verified `.bak`. Nested databases keep their relative path,
+  so `cron/executions.db` and a root `executions.db` no longer collide (#42).
+- **`rookery stop` stops a server in any state.** A client that disconnected
+  during a start left the server running while `rookery stop` reported "server
+  stopped" without touching the backend. Stop now calls the backend in every
+  state, an abandoned SGLang start can be torn down by its container name, and a
+  swap whose new backend fails keeps that backend so a later stop can reach it
+  (#46).
+- **`rookery bench` works on every backend.** It read llama.cpp's `timings`
+  block, so SGLang and vLLM failed every prompt and the CLI reported "no
+  results". It now streams and derives rates from arrival times, counts
+  reasoning tokens as well as content, and prints the per-prompt failure
+  reasons.
+- **`sudo make install` builds as the invoking user.** Building as root failed
+  to find `trunk`, used root's empty cargo registry and left root-owned files in
+  `target/`. Only the install steps run as root now.
+
+### Security
+
+- **quinn-udp 0.5.16 and url 2.5.9** clear RUSTSEC-2026-0538 (the quinn-udp
+  receive loop can spin after a truncated datagram) and RUSTSEC-2026-0592 (stack
+  overflow in `Url::origin()` on nested `blob:` URLs) (#44).
+- **rustls, rustls-webpki and quinn-proto** are bumped to clear RustSec
+  advisories.
+- **Dependency group update** to current tokio, serde, toml, clap, nix, dirs,
+  nvml-wrapper, parking_lot, prometheus-client and others (#45).
+
+### Documentation
+
+- **The docs were audited against the code.** This fixes the nonexistent
+  `rookery config-validate` subcommand (it is `rookery config`), release tracking
+  described as llama.cpp only, backup naming, the adoption identity and orphan
+  sweep, and the SGLang keys that were missing. It adds a worked command backend
+  example. On SGLang v0.5.23 and later, leave `cuda_graph_max_bs` unset and pass
+  the decode width through `extra_args` (#47).
+
+### Notes
+
+- **The systemd unit changed.** After `sudo make install`, run
+  `sudo systemctl daemon-reload` and `sudo systemctl restart rookery`.
+- **Stop any llama-server started through an `exec`ing `command_prefix` before
+  upgrading.** Such a server, started by a build without start-time tracking,
+  has no recorded start time, and its recorded executable is the wrapper rather
+  than llama-server. After the upgrade, reconcile can mark it stopped and the
+  orphan sweep kill it. This only affects builds of main between #34 and #36,
+  since `command_prefix` is new in this release.
+
 ## 0.1.14
 
 ### Fixed
