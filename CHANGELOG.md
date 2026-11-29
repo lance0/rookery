@@ -8,6 +8,42 @@
 
 
 
+## 0.1.16
+
+### Changed
+
+- **trunk is pinned to 0.22.2.** CI installed the latest trunk and the release
+  build ran an unversioned `cargo install trunk`, so the shipped dashboard
+  depended on whichever trunk was newest that day. Both now install 0.22.2, and
+  the contributor docs name the same version.
+
+### Fixed
+
+- **The dashboard shows llama-server settings and labels only for llama-server
+  profiles.** A command profile with no model rendered as ", command" on its
+  card, and the settings panel offered llama-server fields filled with defaults
+  for SGLang, vLLM and command profiles. The card now omits an empty model and
+  the panel points other backends at `config.toml`. The 409 from
+  `PUT /api/config/profile` names the profile's actual backend instead of
+  calling every one a vLLM profile.
+- **`sudo make install` keeps the right `HF_HOME`.** sudo resets the
+  environment, so `HF_HOME` was unset and the unit got `~/.cache/huggingface`.
+  Container backends bind-mount that path, so a reinstall could hide every model
+  kept elsewhere. The install now takes `HF_HOME=` from the make command line,
+  then the value in the installed unit, then the invoking user's login
+  environment, then `~/.cache/huggingface`. It prints which source it used and
+  warns when the directory does not exist.
+- **Profiles come back in a stable order.** `GET /api/profiles` iterated a
+  hash map, so the dashboard's profile cards and `rookery profiles` changed
+  order on every load. The default profile comes first, then the rest by name.
+
+### Notes
+
+- **A reinstall keeps the unit's current `HF_HOME`, including a wrong one.** If
+  an earlier install baked in `~/.cache/huggingface` by mistake, run
+  `sudo make install HF_HOME=/path/to/models` once, then
+  `sudo systemctl daemon-reload` and `sudo systemctl restart rookery`.
+
 ## 0.1.15
 
 ### Added
