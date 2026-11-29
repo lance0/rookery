@@ -63,6 +63,26 @@ pub struct ActionResponse {
     pub status: StatusResponse,
 }
 
+/// Run a request to completion even if the client goes away.
+///
+/// axum drops a handler's future when its connection closes. For a lifecycle
+/// operation that abandons it between two awaits: a `start` cancelled after
+/// `docker run` but before anything recorded the container left a live server
+/// behind a `Starting` state, which `stop` then reported as stopped. Spawning
+/// the handler means a disconnect only loses the response.
+pub async fn run_to_completion(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    match tokio::spawn(next.run(req)).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::error!(error = %e, "request task failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 pub async fn post_start(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartRequest>,
@@ -199,7 +219,11 @@ pub async fn post_stop(
     tracing::info!("stopping server");
 
     let current = state.current_state().await;
-    if matches!(current, rookery_core::state::ServerState::Stopped) {
+    // `Stopped` is trusted only if the backend agrees: never answer "already
+    // stopped" while it still owns a running server.
+    if matches!(current, rookery_core::state::ServerState::Stopped)
+        && !state.backend.lock().await.is_running().await
+    {
         return Ok(Json(ActionResponse {
             success: true,
             message: "server already stopped".into(),
@@ -213,15 +237,11 @@ pub async fn post_stop(
     state.set_server_state(stopping).await;
     state.agent_manager.set_dependency_bounce_suppressed(false);
 
-    let stop_result = match current {
-        rookery_core::state::ServerState::Running { .. }
-        | rookery_core::state::ServerState::Failed { .. } => {
-            // A failed start or swap can leave a container alive behind a
-            // `Failed` state; stop it rather than forgetting it.
-            state.backend.lock().await.stop().await
-        }
-        _ => Ok(()),
-    };
+    // Stop the backend whatever the state says. A failed start or swap can
+    // leave a container alive behind `Failed`, and a cancelled one behind
+    // `Starting` or `Swapping`. Every backend's stop() is a no-op when it owns
+    // nothing.
+    let stop_result = state.backend.lock().await.stop().await;
 
     match stop_result {
         Ok(()) => {
@@ -433,13 +453,16 @@ pub async fn post_swap(
             state.backend.lock().await.set_draining(false);
         };
 
-        // Drain period
+        // Drain period, then stop the old backend. The stop is unconditional:
+        // is_running() can be false while a backend still owns something (a
+        // vLLM `up -d` that never yielded a container id), and the old backend
+        // is dropped below. stop() is a no-op when it owns nothing.
         if was_draining {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if let Err(e) = state.backend.lock().await.stop().await {
-                clear_drain().await;
-                return Err(e);
-            }
+        }
+        if let Err(e) = state.backend.lock().await.stop().await {
+            clear_drain().await;
+            return Err(e);
         }
 
         // Drain served its purpose — clear it on the old backend before proceeding.
@@ -484,7 +507,14 @@ pub async fn post_swap(
         // Start the new backend.
         // If this fails, the old backend (already stopped) stays in AppState
         // but draining was already cleared above, so post_chat won't return 503.
-        new_backend.start(&config, &req.profile).await?;
+        if let Err(e) = new_backend.start(&config, &req.profile).await {
+            drop(config);
+            // Install it anyway: a failed start can still own a container
+            // whose removal failed, and only the installed backend is reached
+            // by a later stop.
+            *state.backend.lock().await = new_backend;
+            return Err(e);
+        }
         drop(config);
 
         // Replace the backend in AppState
@@ -1041,24 +1071,32 @@ pub async fn post_chat(
     let port = match state.current_state().await {
         rookery_core::state::ServerState::Running { port, .. } => port,
         rookery_core::state::ServerState::Sleeping { .. } => {
-            let _op_guard = state.op_lock.lock().await;
-            match state.current_state().await {
-                rookery_core::state::ServerState::Running { port, .. } => port,
-                rookery_core::state::ServerState::Sleeping { profile, .. } => {
-                    tracing::info!(profile = %profile, "waking sleeping server for inference request");
-                    match state.start_profile(&profile, true).await {
-                        Ok(rookery_core::state::ServerState::Running { port, .. }) => port,
-                        Ok(_) => {
-                            state.metrics.inc_chat_error();
-                            return Err(StatusCode::SERVICE_UNAVAILABLE);
-                        }
-                        Err(e) => {
-                            state.metrics.inc_chat_error();
-                            tracing::error!(error = %e, profile = %profile, "failed to wake sleeping server");
-                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            // Wake in a task that owns op_lock, so a client that hangs up mid-wake
+            // cannot abandon the start halfway (see run_to_completion).
+            let wake_state = state.clone();
+            let woke = tokio::spawn(async move {
+                let _op_guard = wake_state.op_lock.lock().await;
+                match wake_state.current_state().await {
+                    rookery_core::state::ServerState::Running { port, .. } => Some(port),
+                    rookery_core::state::ServerState::Sleeping { profile, .. } => {
+                        tracing::info!(profile = %profile, "waking sleeping server for inference request");
+                        match wake_state.start_profile(&profile, true).await {
+                            Ok(rookery_core::state::ServerState::Running { port, .. }) => {
+                                Some(port)
+                            }
+                            Ok(_) => None,
+                            Err(e) => {
+                                tracing::error!(error = %e, profile = %profile, "failed to wake sleeping server");
+                                None
+                            }
                         }
                     }
+                    _ => None,
                 }
+            })
+            .await;
+            match woke {
+                Ok(Some(port)) => port,
                 _ => {
                     state.metrics.inc_chat_error();
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -3965,6 +4003,34 @@ mod tests {
             );
         }
 
+        /// is_running() can be false while a backend still owns something (a
+        /// vLLM `up -d` that never yielded a container id). Replacing it must
+        /// still call stop(), not drop it on is_running()'s word.
+        #[tokio::test]
+        async fn test_start_stops_resident_backend_even_when_not_running() {
+            let resident = StopFailsBackend::new(true);
+            resident
+                .running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let (_dir, state) = build_test_app_state(Some(Box::new(resident)));
+            state
+                .config
+                .write()
+                .await
+                .profiles
+                .insert("vllm_test".into(), vllm_test_profile());
+
+            let result = state.start_profile("vllm_test", false).await;
+            assert!(
+                matches!(result, Err(crate::app_state::StartServerError::Start(_))),
+                "the resident backend's stop() must run (and its failure fail the start)"
+            );
+            assert_eq!(
+                state.backend.lock().await.backend_type(),
+                BackendType::LlamaServer
+            );
+        }
+
         // --- 9. POST /api/stop when running → triggers backend.stop(), transitions to Stopped ---
         #[tokio::test]
         async fn test_route_stop_when_running() {
@@ -4060,6 +4126,103 @@ mod tests {
                 state.current_state().await,
                 rookery_core::state::ServerState::Stopped
             ));
+        }
+
+        // --- 9c. POST /api/stop tears down a backend left by a cancelled start ---
+        //
+        // A start abandoned mid-way (its request future dropped after `docker
+        // run`) left `Starting` with a live container, and post_stop used to
+        // report "server stopped" without calling backend.stop(). The same holds
+        // for a `Stopped` record that the backend contradicts.
+        async fn assert_stop_tears_down(prior: rookery_core::state::ServerState) {
+            let running_info = BackendInfo {
+                pid: None,
+                container_id: Some("deadbeef".into()),
+                port: 8081,
+                profile: "test".into(),
+                started_at: chrono::Utc::now(),
+                backend_type: BackendType::Sglang,
+                command_line: vec!["mock-server".into()],
+                exe_path: None,
+                start_ticks: None,
+            };
+            let backend = MockBackend::running_with(running_info);
+            let (_dir, state) = build_test_app_state(Some(Box::new(backend)));
+            state.set_server_state(prior.clone()).await;
+
+            let app = test_router(state.clone());
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/stop")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            assert!(
+                !state.backend.lock().await.is_running().await,
+                "stop from {prior:?} must call backend.stop()"
+            );
+            assert!(matches!(
+                state.current_state().await,
+                rookery_core::state::ServerState::Stopped
+            ));
+        }
+
+        #[tokio::test]
+        async fn test_route_stop_when_starting_stops_backend() {
+            assert_stop_tears_down(rookery_core::state::ServerState::Starting {
+                profile: "test".into(),
+                since: chrono::Utc::now(),
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn test_route_stop_when_stopped_but_backend_running_stops_it() {
+            assert_stop_tears_down(rookery_core::state::ServerState::Stopped).await;
+        }
+
+        // --- 9d. lifecycle requests survive a client disconnect ---
+        //
+        // axum drops a handler's future when the connection closes. Behind
+        // run_to_completion the handler must still finish.
+        #[tokio::test]
+        async fn test_run_to_completion_survives_client_disconnect() {
+            let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = finished.clone();
+            let app = Router::new().route(
+                "/slow",
+                post(move || {
+                    let flag = flag.clone();
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        "done"
+                    }
+                })
+                .layer(axum::middleware::from_fn(super::run_to_completion)),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(axum::serve(listener, app).into_future());
+
+            // Send a request, then hang up before the handler can answer.
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+                conn.write_all(b"POST /slow HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            assert!(
+                finished.load(std::sync::atomic::Ordering::SeqCst),
+                "the handler must run to completion after the client disconnects"
+            );
         }
 
         // --- 10. POST /api/stop when stopped → 200 no-op ---

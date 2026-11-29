@@ -144,9 +144,9 @@ impl AppState {
                     // `compose down` failed keeps its container identity for a
                     // retry and lands `Failed`. Dropping it would orphan that
                     // container, so stop it first and keep it if that fails.
-                    if backend.is_running().await
-                        && let Err(e) = backend.stop().await
-                    {
+                    // Unconditional: is_running() can miss a backend that still
+                    // owns something, and stop() is a no-op when it owns nothing.
+                    if let Err(e) = backend.stop().await {
                         return Err(StartServerError::Start(format!(
                             "could not stop the resident {:?} backend before replacing it: {e}",
                             backend.backend_type()
