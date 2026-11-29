@@ -70,6 +70,14 @@ pub struct BackendErrorEvent {
 /// methods without knowing which backend is active.
 #[async_trait]
 pub trait InferenceBackend: Send + Sync {
+    /// Which backend implementation this is.
+    ///
+    /// The daemon compares this against the target profile's
+    /// [`Profile::backend_type`](rookery_core::config::Profile::backend_type)
+    /// before starting, so a start cannot silently reuse a resident backend
+    /// built for a different engine.
+    fn backend_type(&self) -> BackendType;
+
     /// Start the backend with the given config and profile name.
     ///
     /// Returns `BackendInfo` on success with all relevant metadata.
@@ -301,6 +309,10 @@ fn backend_info_to_process_info(info: &BackendInfo) -> Result<ProcessInfo> {
 
 #[async_trait]
 impl InferenceBackend for LlamaServerBackend {
+    fn backend_type(&self) -> BackendType {
+        BackendType::LlamaServer
+    }
+
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         let info = self.process_manager.start(config, profile).await?;
         Ok(process_info_to_backend_info(&info))
@@ -587,6 +599,10 @@ fn is_cuda_error(line: &str) -> bool {
 
 #[async_trait]
 impl InferenceBackend for VllmBackend {
+    fn backend_type(&self) -> BackendType {
+        BackendType::Vllm
+    }
+
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         // Generate the compose file FIRST — config-related failures should
         // happen before any Docker commands are executed
@@ -1218,6 +1234,10 @@ impl SglangBackend {
 
 #[async_trait]
 impl InferenceBackend for SglangBackend {
+    fn backend_type(&self) -> BackendType {
+        BackendType::Sglang
+    }
+
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         let prof = config
             .profiles

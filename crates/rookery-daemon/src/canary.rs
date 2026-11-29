@@ -414,6 +414,10 @@ mod tests {
 
     #[async_trait]
     impl InferenceBackend for CanaryMockBackend {
+        fn backend_type(&self) -> BackendType {
+            BackendType::LlamaServer
+        }
+
         async fn start(&self, _config: &Config, profile: &str) -> Result<BackendInfo> {
             self.start_count.fetch_add(1, Ordering::SeqCst);
             if !self.start_succeeds.load(Ordering::SeqCst) {

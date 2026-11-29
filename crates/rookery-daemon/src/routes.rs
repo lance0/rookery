@@ -3272,7 +3272,7 @@ mod tests {
         use tower::ServiceExt;
 
         use crate::test_utils::{MockBackend, build_test_app_state, sync_state_from_backend};
-        use rookery_core::config::BackendType;
+        use rookery_core::config::{BackendType, VllmConfig};
         use rookery_engine::backend::{BackendInfo, InferenceBackend};
 
         /// Build the route subset used for integration testing.
@@ -3684,6 +3684,138 @@ mod tests {
             );
         }
 
+        /// A vLLM profile whose model has no `repo`, so compose generation fails
+        /// before any Docker command runs.
+        fn vllm_test_profile() -> rookery_core::config::Profile {
+            rookery_core::config::Profile {
+                sglang: None,
+                model: "test_model".into(),
+                port: 19877,
+                llama_server: None,
+                vllm: Some(VllmConfig {
+                    docker_image: "vllm/vllm-openai:latest".into(),
+                    gpu_memory_utilization: 0.9,
+                    max_num_seqs: None,
+                    max_num_batched_tokens: None,
+                    max_model_len: None,
+                    quantization: None,
+                    tool_call_parser: None,
+                    kv_cache_dtype: None,
+                    extra_args: vec![],
+                }),
+                ctx_size: 1024,
+                threads: 1,
+                threads_batch: 1,
+                batch_size: 512,
+                ubatch_size: 256,
+                gpu_layers: 0,
+                gpu_index: None,
+                cache_type_k: "f16".into(),
+                cache_type_v: "f16".into(),
+                flash_attention: false,
+                reasoning_budget: 0,
+                chat_template: None,
+                temp: 0.7,
+                top_p: 0.8,
+                top_k: 20,
+                min_p: 0.0,
+                aliases: vec![],
+                extra_args: vec![],
+            }
+        }
+
+        // --- 8b. POST /api/start for a profile with a different engine → the
+        // resident llama-server backend is replaced before start() ---
+        //
+        // LAN-3519 regression test: `start_profile` used to call start() on
+        // whichever backend was resident, so starting a vLLM profile from a
+        // daemon holding a stopped llama-server backend ran llama-server
+        // against a vLLM profile. The replacement must happen before the
+        // `Starting` broadcast, and the constructed backend must be the one
+        // that runs.
+        //
+        // `test_model` has no `repo`, so compose generation fails before any
+        // Docker command; reaching a `VllmBackend` start proves the swap
+        // happened without needing Docker.
+        #[tokio::test]
+        async fn test_route_start_replaces_backend_for_different_engine() {
+            let (_dir, state) = build_test_app_state(None);
+            {
+                let mut config = state.config.write().await;
+                config
+                    .profiles
+                    .insert("vllm_test".into(), vllm_test_profile());
+            }
+
+            assert_eq!(
+                state.backend.lock().await.backend_type(),
+                BackendType::LlamaServer,
+                "test setup should start with the default llama-server backend"
+            );
+
+            let app = test_router(state.clone());
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/start")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"profile":"vllm_test"}"#))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vLLM start should fail at compose generation (test_model has no repo)"
+            );
+
+            assert_eq!(
+                state.backend.lock().await.backend_type(),
+                BackendType::Vllm,
+                "start must replace the resident llama-server backend with the profile's engine"
+            );
+            match state.current_state().await {
+                rookery_core::state::ServerState::Failed { ref profile, .. } => {
+                    assert_eq!(profile, "vllm_test");
+                }
+                other => panic!("expected Failed for vllm_test, got {other:?}"),
+            }
+        }
+
+        // --- 8c. start for a different engine while the resident backend still
+        // owns a server that will not stop → refuse, keep the old backend ---
+        //
+        // A vLLM backend whose `compose down` failed lands `Failed` but keeps
+        // its container. Replacing it would drop the only handle on that
+        // container, so `start_profile` must stop it first and, when the stop
+        // fails, leave it in place.
+        #[tokio::test]
+        async fn test_start_keeps_resident_backend_when_its_stop_fails() {
+            let (_dir, state) = build_test_app_state(Some(Box::new(StopFailsBackend::new(true))));
+            state
+                .config
+                .write()
+                .await
+                .profiles
+                .insert("vllm_test".into(), vllm_test_profile());
+
+            let result = state.start_profile("vllm_test", false).await;
+            assert!(
+                matches!(result, Err(crate::app_state::StartServerError::Start(_))),
+                "a failed stop of the resident backend must fail the start"
+            );
+
+            let backend = state.backend.lock().await;
+            assert_eq!(
+                backend.backend_type(),
+                BackendType::LlamaServer,
+                "the resident backend must not be replaced when it cannot be stopped"
+            );
+            assert!(
+                backend.is_running().await,
+                "the surviving server must stay owned by the resident backend"
+            );
+        }
+
         // --- 9. POST /api/stop when running → triggers backend.stop(), transitions to Stopped ---
         #[tokio::test]
         async fn test_route_stop_when_running() {
@@ -3844,6 +3976,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl InferenceBackend for StopFailsBackend {
+            fn backend_type(&self) -> BackendType {
+                self.info.backend_type
+            }
+
             async fn start(
                 &self,
                 _config: &rookery_core::config::Config,
@@ -4502,6 +4638,45 @@ mod tests {
                 !state.backend.lock().await.is_draining(),
                 "rejected swap must not leave the backend draining"
             );
+
+            let _ = shutdown_tx.send(());
+        }
+
+        // --- 12d. POST /api/swap with the already-running profile → restarts ---
+        //
+        // `rookery reload` then `rookery swap <same profile>` is the documented
+        // way to apply edited flags, and it is the manual lever for bouncing a
+        // server. A same-profile swap must therefore drain and stop the running
+        // server and start a fresh backend, not short-circuit as a no-op. The
+        // new real backend cannot start in test, so the 500 proves the start
+        // was attempted and the stopped mock proves the old server went down.
+        #[tokio::test]
+        async fn test_route_swap_same_profile_restarts() {
+            let (mock_port, shutdown_tx) = spawn_mock_llama_server().await;
+
+            let backend = mock_backend_on_port(mock_port);
+            let (_dir, state) = build_test_app_state(Some(Box::new(backend)));
+            sync_state_from_backend(&state).await;
+
+            let app = test_router_full(state.clone());
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/swap")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"profile":"test"}"#))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "same-profile swap must attempt a fresh start"
+            );
+            assert!(
+                !state.backend.lock().await.is_running().await,
+                "same-profile swap must stop the running server"
+            );
+            assert!(!state.backend.lock().await.is_draining());
 
             let _ = shutdown_tx.send(());
         }

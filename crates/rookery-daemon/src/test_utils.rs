@@ -33,6 +33,7 @@ use crate::metrics::RuntimeMetrics;
 pub struct MockBackend {
     running: AtomicBool,
     draining: AtomicBool,
+    backend_type: BackendType,
     info: Mutex<Option<BackendInfo>>,
 }
 
@@ -47,6 +48,7 @@ impl MockBackend {
         Self {
             running: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            backend_type: BackendType::LlamaServer,
             info: Mutex::new(None),
         }
     }
@@ -56,6 +58,7 @@ impl MockBackend {
         Self {
             running: AtomicBool::new(true),
             draining: AtomicBool::new(false),
+            backend_type: info.backend_type,
             info: Mutex::new(Some(info)),
         }
     }
@@ -63,6 +66,10 @@ impl MockBackend {
 
 #[async_trait]
 impl InferenceBackend for MockBackend {
+    fn backend_type(&self) -> BackendType {
+        self.backend_type
+    }
+
     async fn start(&self, config: &Config, profile: &str) -> Result<BackendInfo> {
         let backend_type = config
             .profiles
