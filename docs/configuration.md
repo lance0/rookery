@@ -84,7 +84,7 @@ release_check_interval = 1800             # seconds between upstream release che
   ```
   # Caddy (automatic HTTPS)
   rookery.local {
-      reverse_proxy localhost:3131
+      reverse_proxy localhost:3000   # your `listen` address
   }
   ```
 
@@ -300,7 +300,6 @@ mamba_radix_cache_strategy = "extra_buffer_lazy"
 kv_cache_dtype = "fp8_e4m3"
 attention_backend = "flashinfer"
 chunked_prefill_size = 1024
-cuda_graph_max_bs = 1
 cuda_graph_backend_prefill = "disabled"
 max_running_requests = 1
 reasoning_parser = "qwen3"
@@ -308,6 +307,17 @@ tool_call_parser = "qwen3_coder"
 language_model_only = true   # drop the vision tower, hand the memory to KV
 enable_metrics = true        # default; the dashboard scrapes /metrics
 hf_cache = "/path/to/hf/cache"   # optional; defaults to $HF_HOME, else ~/.cache/huggingface
+```
+
+`cuda_graph_max_bs` was removed here. It passes `--cuda-graph-max-bs`, which
+SGLang v0.5.23 removed; on that image it fails at startup with an "ambiguous
+option" error, because the flag was split into `--cuda-graph-max-bs-decode` and
+`--cuda-graph-max-bs-prefill`. On v0.5.23 and later, leave the key unset and
+pass the decode width through `extra_args` instead:
+
+```toml
+[profiles.qwen38_sglang.sglang]
+extra_args = ["--cuda-graph-max-bs-decode", "1"]
 ```
 
 Three more keys are accepted: `shm_size` (default `"16g"`, the container's
@@ -428,9 +438,9 @@ env = { HOST = "127.0.0.1", PORT = "8081" }
 workdir = "/opt/ingine"
 ```
 
-Ingine's default port is 8003, so `PORT` must be set to the profile's port. The
-profile's `env` sets it for this process, and the wrapper also reads `PORT` from
-`~/.config/ingine/env`. Keep the two equal.
+Ingine's default port is 8003. The profile's `env` sets `PORT` for this process,
+and environment variables override `~/.config/ingine/env`, so the profile's port
+wins. A `PORT` in that file only affects ingine when you run it by hand.
 
 Ingine loads its weights before it answers `/health`, so the default
 `health_path` works, and the default 300 s `startup_timeout_secs` is ample. Its

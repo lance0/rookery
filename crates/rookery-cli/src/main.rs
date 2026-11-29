@@ -112,7 +112,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: AuthCommands,
     },
-    /// Show upstream release status (llama.cpp)
+    /// Show upstream release status for the running backend (llama.cpp, SGLang or vLLM)
     Releases {
         /// Output as JSON
         #[arg(long)]

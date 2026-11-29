@@ -211,7 +211,8 @@ data_dir = "/path/to/agent/data"
 # kv_cache_dtype = "fp8_e4m3"
 # attention_backend = "flashinfer"   # trtllm_mha is SM100-only
 # chunked_prefill_size = 1024
-# cuda_graph_max_bs = 1
+# On SGLang v0.5.23+ the cuda_graph_max_bs key is gone (see docs/configuration.md);
+# pass the decode width with extra_args = ["--cuda-graph-max-bs-decode", "1"].
 # cuda_graph_backend_prefill = "disabled"
 # max_running_requests = 1
 # reasoning_parser = "qwen3"
@@ -237,8 +238,9 @@ data_dir = "/path/to/agent/data"
 # startup_timeout_secs = 300                   # default; raise for slow loads
 #
 # Worked example: ingine, a CUDA OpenAI-compatible server for one RTX 5090.
-# Its default port is 8003, so PORT must match the profile (also set PORT in
-# ~/.config/ingine/env). See docs/configuration.md#worked-example-ingine.
+# Its default port is 8003. The profile's env sets PORT for this process and
+# overrides ~/.config/ingine/env, so the profile's port wins.
+# See docs/configuration.md#worked-example-ingine.
 #
 # [profiles.inkling]
 # port = 8081
