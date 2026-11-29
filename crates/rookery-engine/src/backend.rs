@@ -1546,7 +1546,11 @@ mod tests {
             !info.command_line.is_empty(),
             "command_line should be populated"
         );
-        assert_eq!(info.exe_path, Some(script_path.clone()));
+        // The script is interpreted, so exe_path is the shell running it, read
+        // from /proc/<pid>/exe at spawn.
+        let exe = info.exe_path.clone().expect("exe_path should be set");
+        assert_ne!(exe, script_path);
+        assert!(exe.is_absolute() && exe.exists());
 
         // is_running should be true now
         assert!(backend.is_running().await, "should be running after start");

@@ -97,8 +97,10 @@ impl GpuMonitor {
         if let Ok(stats) = self.stats() {
             for gpu in stats {
                 for proc in gpu.processes {
+                    // A command_prefix wrapper may run llama-server as its own
+                    // child, so anything under the tracked PID is ours too.
                     if (proc.name.contains("llama-server") || proc.name.contains("llama_server"))
-                        && tracked_pid != Some(proc.pid)
+                        && !tracked_pid.is_some_and(|t| is_same_or_descendant(proc.pid, t))
                     {
                         orphans.push(proc);
                     }
@@ -107,6 +109,33 @@ impl GpuMonitor {
         }
         orphans
     }
+}
+
+/// True if `pid` is `ancestor` or sits below it in the parent chain. Starting a
+/// new session does not change a process's parent, so setsid children count.
+fn is_same_or_descendant(pid: u32, ancestor: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..32 {
+        if cur == ancestor {
+            return true;
+        }
+        if cur <= 1 {
+            return false;
+        }
+        // ppid is field 4; parse after the last ')' since comm may contain
+        // spaces and parentheses.
+        let Some(ppid) = std::fs::read_to_string(format!("/proc/{cur}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let rest = &stat[stat.rfind(')')? + 1..];
+                rest.split_whitespace().nth(1)?.parse().ok()
+            })
+        else {
+            return false;
+        };
+        cur = ppid;
+    }
+    false
 }
 
 /// Read process name from /proc/<pid>/comm
@@ -132,6 +161,17 @@ mod tests {
             "process_name for our own PID should not fall back, got: {name}"
         );
         assert!(!name.is_empty());
+    }
+
+    #[test]
+    fn test_is_same_or_descendant() {
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        assert!(is_same_or_descendant(me, me));
+        assert!(is_same_or_descendant(me, parent));
+        assert!(!is_same_or_descendant(parent, me));
+        assert!(!is_same_or_descendant(me, 999_999_999));
+        assert!(!is_same_or_descendant(999_999_999, me));
     }
 
     #[test]

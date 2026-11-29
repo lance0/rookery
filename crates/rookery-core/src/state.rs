@@ -422,6 +422,37 @@ mod tests {
         }
     }
 
+    // A wrapper in command_prefix makes /proc/<pid>/exe the wrapper's
+    // interpreter, not llama-server. Adoption has to accept whatever that link
+    // was at spawn time, and reject a path the process is not running.
+    #[test]
+    fn test_reconcile_adopts_when_exe_path_matches_proc_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = StatePersistence {
+            path: dir.path().join("state.json"),
+        };
+        let running = |exe: PathBuf| ServerState::Running {
+            profile: "fast".into(),
+            pid: std::process::id(),
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec!["/usr/local/bin/wrapper".into(), "llama-server".into()],
+            exe_path: Some(exe),
+            backend_type: BackendType::LlamaServer,
+            container_id: None,
+        };
+
+        let own_exe = std::fs::read_link("/proc/self/exe").unwrap();
+        assert!(matches!(
+            persistence.reconcile(running(own_exe)),
+            ServerState::Running { .. }
+        ));
+        assert!(matches!(
+            persistence.reconcile(running(PathBuf::from("/nonexistent/llama-server"))),
+            ServerState::Stopped
+        ));
+    }
+
     // Roundtrip with LlamaServer defaults
     #[test]
     fn test_state_persistence_roundtrip_llama_server_defaults() {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
@@ -82,6 +82,12 @@ pub struct LlamaServerConfig {
 
     #[serde(default)]
     pub extra_args: Vec<String>,
+
+    /// Command placed in front of the llama-server binary, e.g. a wrapper
+    /// script: `["/usr/local/bin/wrapper", "--flag"]`. The first element must
+    /// be an absolute path. Empty runs llama-server directly.
+    #[serde(default)]
+    pub command_prefix: Vec<String>,
 }
 
 impl Default for LlamaServerConfig {
@@ -104,6 +110,7 @@ impl Default for LlamaServerConfig {
             top_k: default_top_k(),
             min_p: 0.0,
             extra_args: Vec::new(),
+            command_prefix: Vec::new(),
         }
     }
 }
@@ -507,6 +514,7 @@ impl Profile {
                 top_k: self.top_k,
                 min_p: self.min_p,
                 extra_args: self.extra_args.clone(),
+                command_prefix: Vec::new(),
             })
         }
     }
@@ -742,6 +750,21 @@ impl Config {
                 )));
             }
 
+            // The daemon runs under systemd with a minimal PATH, so a bare
+            // command name here would fail at spawn time rather than now.
+            if let Some(first) = profile
+                .llama_server
+                .as_ref()
+                .and_then(|ls| ls.command_prefix.first())
+            {
+                let path = Path::new(first);
+                if !path.is_absolute() || !path.exists() {
+                    return Err(Error::ConfigValidation(format!(
+                        "profile '{name}': command_prefix[0] must be an absolute path to an existing file, got '{first}'"
+                    )));
+                }
+            }
+
             // Validate vLLM-specific fields
             if let Some(ref vllm) = profile.vllm {
                 let gpu_mem = vllm.gpu_memory_utilization;
@@ -798,7 +821,8 @@ impl Config {
     ) -> Result<Vec<String>> {
         let ls = profile.llama_server_config().unwrap_or_default();
 
-        let mut args = vec![self.llama_server.to_string_lossy().into_owned()];
+        let mut args = ls.command_prefix.clone();
+        args.push(self.llama_server.to_string_lossy().into_owned());
 
         // Model source
         match model.source.as_str() {
@@ -1232,6 +1256,77 @@ ctx_size = 4096
             bin.display()
         ))
         .unwrap()
+    }
+
+    fn prefix_config(bin: &std::path::Path, prefix: Option<&str>) -> Config {
+        let prefix_line = prefix
+            .map(|p| format!("command_prefix = {p}"))
+            .unwrap_or_default();
+        toml::from_str(&format!(
+            r#"
+llama_server = "{}"
+default_profile = "fast"
+
+[models.m]
+source = "local"
+path = "/models/m.gguf"
+
+[profiles.fast]
+model = "m"
+port = 8081
+
+[profiles.fast.llama_server]
+ctx_size = 4096
+{prefix_line}
+"#,
+            bin.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_command_prefix_is_prepended() {
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        let wrapper = tempfile::NamedTempFile::new().unwrap();
+        let prefix = format!(r#"["{}", "--verbose"]"#, wrapper.path().display());
+        let config = prefix_config(bin.path(), Some(&prefix));
+        config.validate().unwrap();
+
+        let args = config.resolve_command_line("fast").unwrap();
+        let bare = prefix_config(bin.path(), None)
+            .resolve_command_line("fast")
+            .unwrap();
+        assert_eq!(args[0], wrapper.path().to_string_lossy());
+        assert_eq!(args[1], "--verbose");
+        assert_eq!(args[2..], bare[..]);
+    }
+
+    #[test]
+    fn test_command_prefix_absent_or_empty_leaves_command_unchanged() {
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        let absent = prefix_config(bin.path(), None)
+            .resolve_command_line("fast")
+            .unwrap();
+        let empty = prefix_config(bin.path(), Some("[]"))
+            .resolve_command_line("fast")
+            .unwrap();
+        assert_eq!(absent[0], bin.path().to_string_lossy());
+        assert_eq!(absent, empty);
+    }
+
+    #[test]
+    fn test_command_prefix_validation_rejects_relative_or_missing() {
+        let bin = tempfile::NamedTempFile::new().unwrap();
+        for bad in [r#"["wrapper"]"#, r#"["/nonexistent/wrapper"]"#] {
+            let msg = prefix_config(bin.path(), Some(bad))
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains("profile 'fast'") && msg.contains("command_prefix"),
+                "should name the profile and the key for {bad}: {msg}"
+            );
+        }
     }
 
     // A `source` typo used to validate clean and then produce a llama-server
