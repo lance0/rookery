@@ -286,6 +286,13 @@ async fn main() {
 
                                 match correct_backend.adopt(adopt_info).await {
                                     Ok(()) => {
+                                        // Persist the adopted identity: adopt() may
+                                        // have captured start ticks (and a live exe
+                                        // link) that an older state file lacked.
+                                        let adopted = correct_backend.to_server_state().await;
+                                        if adopted.is_running() {
+                                            final_state = adopted;
+                                        }
                                         *backend.lock().await = correct_backend;
                                     }
                                     Err(e) => {

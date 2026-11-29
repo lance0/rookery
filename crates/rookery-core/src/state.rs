@@ -249,12 +249,11 @@ fn is_process_alive(pid: u32, expected_exe: Option<&Path>, expected_ticks: Optio
         return false;
     }
 
-    // A recycled PID points at a different process; reject it outright even if
-    // the executable happens to match (e.g. another llama-server).
-    if let Some(expected) = expected_ticks
-        && process_start_ticks(pid) != Some(expected)
-    {
-        return false;
+    // Start ticks are the identity when recorded: a match proves it is the same
+    // process (the exe link may legitimately differ, e.g. after an exec wrapper),
+    // and a mismatch means a recycled PID even if the executable is identical.
+    if let Some(expected) = expected_ticks {
+        return process_start_ticks(pid) == Some(expected);
     }
 
     if let Some(expected) = expected_exe {
@@ -519,6 +518,28 @@ mod tests {
             ),
             "matching start ticks must stay Running"
         );
+    }
+
+    // Matching start ticks prove identity, so a stale exe path (e.g. recorded
+    // before an exec wrapper replaced itself) must not mark the process dead.
+    #[test]
+    fn test_reconcile_matching_ticks_ignores_exe_mismatch() {
+        let persistence = StatePersistence::new();
+        let state = ServerState::Running {
+            start_ticks: Some(process_start_ticks(std::process::id()).expect("own start ticks")),
+            profile: "fast".into(),
+            pid: std::process::id(),
+            port: 8081,
+            since: Utc::now(),
+            command_line: vec![],
+            exe_path: Some(PathBuf::from("/nonexistent/wrapper")),
+            backend_type: BackendType::LlamaServer,
+            container_id: None,
+        };
+        assert!(matches!(
+            persistence.reconcile(state),
+            ServerState::Running { .. }
+        ));
     }
 
     // Roundtrip with LlamaServer defaults
