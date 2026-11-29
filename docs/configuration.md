@@ -193,11 +193,10 @@ The first element must be an absolute path to an existing file, since the daemon
 usually runs under systemd with a minimal `PATH`. An empty or absent prefix runs
 llama-server directly.
 
-The wrapper should `exec` llama-server, or at least forward signals to it.
-Rookery tracks and stops the PID it spawned, which is the wrapper; a wrapper
-that keeps llama-server as a separate child process will not pass `SIGTERM`
-along on its own, and after a daemon restart rookery kills that child as an
-orphan llama-server.
+Rookery signals only the PID it spawned, which is the wrapper. A wrapper that
+`exec`s llama-server needs nothing more. A wrapper that keeps llama-server as a
+child process must forward `SIGTERM` to it and have it exit within the 10
+second stop window, after which rookery sends `SIGKILL` to the wrapper alone.
 
 ### KV Cache Quantization
 
