@@ -271,6 +271,7 @@ pub fn build_test_app_state(
         hardware_profile,
         github_client: rookery_engine::releases::GitHubClient::new(None),
         release_cache: RwLock::new(rookery_engine::releases::ReleaseCache::default()),
+        download_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
     });
 
     (dir, app_state)

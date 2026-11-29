@@ -276,6 +276,13 @@ async fn main() {
         }
     };
 
+    // Remove temp files left by interrupted pulls before any download can
+    // start (after the bind, so a second daemon that cannot bind exits first), so a stale .part cannot be mistaken for progress.
+    let swept = rookery_engine::models::sweep_partials();
+    if swept > 0 {
+        tracing::info!(removed = swept, "swept leftover model download partials");
+    }
+
     // Init GPU monitor (non-fatal if NVML unavailable)
     let gpu_monitor = match GpuMonitor::new() {
         Ok(m) => {
@@ -625,6 +632,7 @@ async fn main() {
         hardware_profile,
         github_client: rookery_engine::releases::GitHubClient::new(github_token.as_deref()),
         release_cache: RwLock::new(rookery_engine::releases::ReleaseCache::default()),
+        download_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
     });
 
     // Auto-start default profile if configured and no server is running.

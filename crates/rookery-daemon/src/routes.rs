@@ -2,6 +2,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::app_state::AppState;
@@ -2088,15 +2089,57 @@ pub struct PullRequest {
     pub quant: Option<String>,
 }
 
+type PullError = (StatusCode, Json<serde_json::Value>);
+
+fn pull_error(status: StatusCode, message: impl Into<String>) -> PullError {
+    (status, Json(serde_json::json!({ "error": message.into() })))
+}
+
+/// Claim `dests` that no in-flight pull already holds; return the newly
+/// claimed ones. The claim is synchronous so two requests cannot both start
+/// writing the same destination.
+fn claim_downloads(
+    registry: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    dests: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    dests
+        .into_iter()
+        .filter(|dest| registry.insert(dest.clone()))
+        .collect()
+}
+
+/// Releases a pull's destination claims however its download task ends.
+struct DownloadClaims {
+    state: Arc<AppState>,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for DownloadClaims {
+    fn drop(&mut self) {
+        let mut registry = self
+            .state
+            .download_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for path in &self.paths {
+            registry.remove(path);
+        }
+    }
+}
+
 pub async fn post_models_pull(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PullRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, PullError> {
     let repo = rookery_engine::models::normalize_repo(&req.repo);
 
     let files = state.hf_client.list_files(&repo).await.map_err(|e| {
         tracing::error!(error = %e, "failed to list files for pull");
-        StatusCode::BAD_GATEWAY
+        pull_error(
+            StatusCode::BAD_GATEWAY,
+            format!("failed to list files: {e}"),
+        )
     })?;
 
     let quants = rookery_engine::models::extract_quants(&files);
@@ -2129,25 +2172,87 @@ pub async fn post_models_pull(
         .find(|q| q.label == quant_label)
         .ok_or_else(|| {
             tracing::error!(quant = %quant_label, "quant not found");
-            StatusCode::NOT_FOUND
+            pull_error(
+                StatusCode::NOT_FOUND,
+                format!("quant '{quant_label}' not found"),
+            )
         })?;
 
-    let download_files: Vec<(String, String)> = quant
-        .files
-        .iter()
-        .map(|f| {
-            let dest = rookery_engine::models::cache_path(&repo, &f.path);
-            (f.path.clone(), dest.to_string_lossy().to_string())
-        })
-        .collect();
+    // Refuse up front rather than filling the disk halfway through a pull.
+    let cache_dir = rookery_engine::models::llama_cache_dir();
+    match rookery_engine::models::free_space_bytes(&cache_dir) {
+        Some(free) if free < quant.total_bytes => {
+            tracing::warn!(
+                free_bytes = free,
+                needed_bytes = quant.total_bytes,
+                "insufficient disk space for model pull"
+            );
+            return Err(pull_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "insufficient disk space: need {} bytes, {} available",
+                    quant.total_bytes, free
+                ),
+            ));
+        }
+        Some(_) => {}
+        None => tracing::warn!(
+            dir = %cache_dir.display(),
+            "could not query free disk space; starting pull without precheck"
+        ),
+    }
+
+    // Resolve every destination before claiming or spawning: a traversal
+    // filename rejects the whole pull with a 400 instead of being written.
+    let mut candidates = Vec::with_capacity(quant.files.len());
+    for file in &quant.files {
+        let dest = rookery_engine::models::cache_path(&repo, &file.path).map_err(|e| {
+            tracing::error!(file = %file.path, error = %e, "rejected model path");
+            pull_error(StatusCode::BAD_REQUEST, e)
+        })?;
+        candidates.push((file.path.clone(), dest, file.size));
+    }
+
+    // Claim synchronously before spawning: files already on disk or already
+    // held by an in-flight pull are skipped, never downloaded twice.
+    let mut download_files = Vec::new();
+    let mut claimed = Vec::new();
+    for (filename, dest, size) in candidates {
+        if dest.exists() {
+            tracing::info!(file = %filename, "already cached, skipping");
+            continue;
+        }
+        if claim_downloads(&state.download_claims, [dest.clone()]).is_empty() {
+            tracing::info!(file = %filename, "already being downloaded, skipping");
+            continue;
+        }
+        claimed.push(dest.clone());
+        download_files.push((filename, dest, size));
+    }
+
+    if download_files.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "started": false,
+            "repo": repo,
+            "quant": quant_label,
+            "files": [],
+            "message": "all files already cached or being downloaded",
+        })));
+    }
 
     let repo_clone = repo.clone();
     let label_clone = quant_label.clone();
     let state_tx = state.state_tx.clone();
-    let files_for_response: Vec<String> = download_files.iter().map(|(f, _)| f.clone()).collect();
+    let files_for_response: Vec<String> =
+        download_files.iter().map(|(f, _, _)| f.clone()).collect();
+    let claims = DownloadClaims {
+        state: state.clone(),
+        paths: claimed,
+    };
 
     // Spawn background download
     tokio::spawn(async move {
+        let _claims = claims;
         let client = rookery_engine::models::HfClient::new();
         let (progress_tx, _) =
             tokio::sync::watch::channel(rookery_engine::models::DownloadProgress {
@@ -2158,8 +2263,7 @@ pub async fn post_models_pull(
                 done: false,
             });
 
-        for (filename, dest_str) in &download_files {
-            let dest = std::path::PathBuf::from(dest_str);
+        for (filename, dest, expected_size) in &download_files {
             if dest.exists() {
                 tracing::info!(file = %filename, "already cached, skipping");
                 continue;
@@ -2167,7 +2271,13 @@ pub async fn post_models_pull(
 
             tracing::info!(repo = %repo_clone, file = %filename, "downloading");
             match client
-                .download_file(&repo_clone, filename, &dest, Some(&progress_tx))
+                .download_file(
+                    &repo_clone,
+                    filename,
+                    dest,
+                    Some(*expected_size),
+                    Some(&progress_tx),
+                )
                 .await
             {
                 Ok(()) => {
@@ -2335,6 +2445,26 @@ fn status_from_state(state: &rookery_core::state::ServerState) -> StatusResponse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_duplicate_pull_claims_only_first_wins() {
+        let registry = std::sync::Mutex::new(std::collections::HashSet::new());
+        let dest = PathBuf::from("/tmp/models/Model-Q4_K_M.gguf");
+
+        let first = claim_downloads(&registry, [dest.clone()]);
+        assert_eq!(first, vec![dest.clone()], "first pull must claim the file");
+
+        let second = claim_downloads(&registry, [dest.clone()]);
+        assert!(
+            second.is_empty(),
+            "second pull of the same file must be skipped"
+        );
+
+        // Releasing the claim (the task's guard running) lets a later pull in.
+        registry.lock().unwrap().remove(&dest);
+        let third = claim_downloads(&registry, [dest.clone()]);
+        assert_eq!(third, vec![dest], "released claim must be claimable again");
+    }
 
     // === Fix #3: StatusResponse always includes 'backend' key (null when stopped)
     #[test]

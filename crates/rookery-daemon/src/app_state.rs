@@ -53,6 +53,9 @@ pub struct AppState {
     pub hardware_profile: HardwareProfile,
     pub github_client: GitHubClient,
     pub release_cache: RwLock<ReleaseCache>,
+    /// Destinations claimed by an in-flight model pull. Two pulls of the same
+    /// quant must not share a temp file, so the second one skips.
+    pub download_claims: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 impl AppState {
