@@ -832,6 +832,14 @@ fn user_friendly_io_error(e: &std::io::Error) -> String {
 /// tuned for an mmap'd local binary.
 const SGLANG_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long `start()` waits for `docker run` to produce a container.
+///
+/// A first run pulls the image inside this window (multi-GB, cold network), so
+/// this is a pull budget, not a container-creation budget. The `docker run`
+/// client exiting is the fast failure signal; the bound only covers a client
+/// that is wedged rather than working.
+const SGLANG_CONTAINER_APPEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
 /// Docker-based SGLang backend, driven by plain `docker run` rather than compose.
 ///
 /// Unlike [`VllmBackend`] there is no compose file: the container is fully
