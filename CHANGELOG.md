@@ -5,8 +5,12 @@
 > predate that change and are left as originally published.
 
 
+## Unreleased
 
-
+- **The canary's busy guard reads `active_request` and `waiting_requests`.**
+  Command servers that report load under those names in `health_path` were
+  read as idle, so a long prefill or generation could look like a hang and get
+  a healthy server restarted.
 
 ## 0.1.16
 
