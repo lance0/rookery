@@ -5,12 +5,19 @@
 > predate that change and are left as originally published.
 
 
-## Unreleased
+## 0.1.17
+
+### Fixed
 
 - **The canary's busy guard reads `active_request` and `waiting_requests`.**
   Command servers that report load under those names in `health_path` were
   read as idle, so a long prefill or generation could look like a hang and get
   a healthy server restarted.
+
+### Security
+
+- **serde_json 1.0.157**, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
 
 ## 0.1.16
 
