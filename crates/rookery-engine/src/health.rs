@@ -155,15 +155,18 @@ pub async fn check_slots_busy(port: u16, health_path: Option<&str>, timeout: Dur
 }
 
 /// True when a health body reports a request running or queued, e.g.
-/// `{"status":"ok","running":true,"waiting":2}`. Either field may be a count
-/// or a bool; `true` or a number above zero means busy. Bodies without them
-/// (llama-server's `{"status":"ok"}`) are not busy.
+/// `{"status":"ok","running":true,"waiting":2}` or
+/// `{"status":"ok","active_request":true,"waiting_requests":2}`. Each field may
+/// be a count or a bool; `true` or a number above zero means busy. Bodies
+/// without them (llama-server's `{"status":"ok"}`) are not busy.
 fn health_reports_busy(body: &serde_json::Value) -> bool {
-    ["running", "waiting"].iter().any(|k| match body.get(k) {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(v) => v.as_f64().is_some_and(|n| n > 0.0),
-        None => false,
-    })
+    ["running", "waiting", "active_request", "waiting_requests"]
+        .iter()
+        .any(|k| match body.get(k) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(v) => v.as_f64().is_some_and(|n| n > 0.0),
+            None => false,
+        })
 }
 
 /// True when an SGLang Prometheus scrape shows a request running or queued.
@@ -513,6 +516,19 @@ mod tests {
             &json!({"running": false, "waiting": 3})
         ));
         assert!(health_reports_busy(&json!({"waiting": true})));
+        // The `active_request` / `waiting_requests` spelling.
+        assert!(health_reports_busy(&json!({
+            "status": "ok", "active_request": true, "waiting_requests": 0, "requests": 7
+        })));
+        assert!(health_reports_busy(
+            &json!({"active_request": false, "waiting_requests": 1})
+        ));
+        assert!(
+            !health_reports_busy(&json!({
+                "status": "ok", "active_request": false, "waiting_requests": 0, "requests": 7
+            })),
+            "`requests` is a lifetime total, not load"
+        );
         assert!(!health_reports_busy(
             &json!({"running": false, "waiting": false})
         ));

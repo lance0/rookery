@@ -406,8 +406,10 @@ make `health_path` an endpoint that fails until loading finishes.
 
 The canary does not restart a busy server. After llama-server's `/slots` and
 SGLang's `/metrics`, it reads `health_path` and treats a JSON body with
-`running` or `waiting` set to `true` or a number above zero as busy, for
-example `{"status":"ok","running":true,"waiting":2}`. The fields must mean
+`running`, `waiting`, `active_request` or `waiting_requests` set to `true` or
+a number above zero as busy, for example
+`{"status":"ok","running":true,"waiting":2}` or
+`{"status":"ok","active_request":true,"waiting_requests":0}`. The fields must mean
 requests in flight and queued: a server that sends `"running": true` to mean
 "the process is up" reads as permanently busy, and the canary will never
 restart it when it wedges. A server that reports neither is never considered
