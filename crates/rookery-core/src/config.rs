@@ -730,6 +730,23 @@ impl Config {
         }
     }
 
+    /// Profiles in display order: the default first, then the rest by name.
+    ///
+    /// `profiles` is a `HashMap`, so iterating it directly changes order on
+    /// every run. Anything that lists profiles for a person should use this.
+    pub fn sorted_profiles(&self) -> Vec<(&String, &Profile)> {
+        let mut sorted: Vec<_> = self.profiles.iter().collect();
+        sorted.sort_by_key(|(name, _)| (**name != self.default_profile, *name));
+        sorted
+    }
+
+    /// Agents ordered by name, for the same reason as [`Self::sorted_profiles`].
+    pub fn sorted_agents(&self) -> Vec<(&String, &AgentConfig)> {
+        let mut sorted: Vec<_> = self.agents.iter().collect();
+        sorted.sort_by_key(|(name, _)| *name);
+        sorted
+    }
+
     /// Returns true if any profile uses llama-server as its backend.
     fn has_llama_server_profiles(&self) -> bool {
         self.profiles
@@ -2196,6 +2213,55 @@ ctx_size = 262144
         assert_eq!(loaded.models["qwen"].estimated_vram_mb, Some(5000));
         let ls = loaded.profiles["fast"].llama_server_config().unwrap();
         assert_eq!(ls.ctx_size, 131072);
+    }
+
+    #[test]
+    fn test_sorted_profiles_and_agents_have_a_stable_order() {
+        let config: Config = toml::from_str(
+            r#"
+            llama_server = "/usr/bin/llama-server"
+            default_profile = "mid"
+
+            [models.m]
+            source = "hf"
+            repo = "test/model"
+
+            [profiles.zeta]
+            model = "m"
+            port = 8081
+            [profiles.mid]
+            model = "m"
+            port = 8081
+            [profiles.beta]
+            model = "m"
+            port = 8081
+            [profiles.alpha]
+            model = "m"
+            port = 8081
+
+            [agents.zed]
+            command = "zed"
+            [agents.bot]
+            command = "bot"
+            [agents.ant]
+            command = "ant"
+            "#,
+        )
+        .unwrap();
+
+        let profiles: Vec<&str> = config
+            .sorted_profiles()
+            .into_iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(profiles, ["mid", "alpha", "beta", "zeta"]);
+
+        let agents: Vec<&str> = config
+            .sorted_agents()
+            .into_iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(agents, ["ant", "bot", "zed"]);
     }
 
     #[test]

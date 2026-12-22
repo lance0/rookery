@@ -751,7 +751,7 @@ async fn cmd_config_validate(json: bool) -> Result<(), Box<dyn std::error::Error
     }
 
     println!("\nprofiles:");
-    for name in config.profiles.keys() {
+    for (name, _) in config.sorted_profiles() {
         let args = config.resolve_command_line(name)?;
         let default_marker = if name == &config.default_profile {
             " (default)"
@@ -765,7 +765,7 @@ async fn cmd_config_validate(json: bool) -> Result<(), Box<dyn std::error::Error
 
     if !config.agents.is_empty() {
         println!("agents:");
-        for (name, agent) in &config.agents {
+        for (name, agent) in config.sorted_agents() {
             let auto = if agent.auto_start {
                 " (auto-start)"
             } else {

@@ -636,12 +636,9 @@ pub async fn post_swap(
 
 pub async fn get_profiles(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let config = state.config.read().await;
-    // Profiles live in a HashMap, so sort for a stable order across loads:
-    // the default first, then by name. The dashboard and `rookery profiles`
-    // both render in this order.
-    let mut sorted: Vec<_> = config.profiles.iter().collect();
-    sorted.sort_by_key(|(name, _)| (**name != config.default_profile, *name));
-    let profiles: Vec<serde_json::Value> = sorted
+    // The dashboard and `rookery profiles` both render in this order.
+    let profiles: Vec<serde_json::Value> = config
+        .sorted_profiles()
         .into_iter()
         .map(|(name, p)| {
             let is_default = name == &config.default_profile;
@@ -1685,7 +1682,11 @@ pub struct AgentsResponse {
 
 pub async fn get_agents(State(state): State<Arc<AppState>>) -> Json<AgentsResponse> {
     let config = state.config.read().await;
-    let configured: Vec<String> = config.agents.keys().cloned().collect();
+    let configured: Vec<String> = config
+        .sorted_agents()
+        .into_iter()
+        .map(|(name, _)| name.clone())
+        .collect();
 
     // Enrich agent list with health metrics
     let mut agents = Vec::new();

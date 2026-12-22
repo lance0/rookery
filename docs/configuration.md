@@ -201,6 +201,11 @@ Rookery signals only the PID it spawned, which is the wrapper. A wrapper that
 child process must forward `SIGTERM` to it and have it exit within the 10
 second stop window, after which rookery sends `SIGKILL` to the wrapper alone.
 
+A wrapper that relays or records requests also sees the inference canary: a
+chat completion with the single message `hi` and `max_tokens: 1`, sent every
+minute while the server is running. Pass it through, but don't store it as a
+real conversation.
+
 ### KV Cache Quantization
 
 | Type | Quality | VRAM Usage | Notes |
