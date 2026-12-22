@@ -5,6 +5,15 @@
 > predate that change and are left as originally published.
 
 
+## Unreleased
+
+### Fixed
+
+- **`rookery config` lists profiles and agents in a stable order.** It looped
+  over a hash map, so the order changed between runs. Profiles now come back
+  default first, then by name, matching `rookery profiles`. The configured
+  agents in `/api/agents` and `rookery agent status` are sorted by name too.
+
 ## 0.1.17
 
 ### Fixed
